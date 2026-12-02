@@ -106,6 +106,21 @@ Client Core 里以下部分**没有**接进来，原因是缺依赖或平台不�
 
 ---
 
+## DSH 插件生态适配
+
+本插件是**专门为 DSH 适配的 Cordis Host 插件**，不是通用 Python 库。适配点包括：
+
+- `package.json` 的 `dsh.bundle.patch` + `cordis.patch.yml`：可由 DSH 插件管理器加载/配置；
+- `inject = ['tools', 'systemPrompt']`，用 `ctx.tools.register` 注册 6 个工具；
+- `ctx.systemPrompt.section/context`：每轮注入真实内在状态（需求/情绪/自我/承诺/成长/身体）；
+- `ctx.on('session/event')` 只认真实用户消息（过滤 runtime 快照与插件注入）；
+- `ctx.on('tools/result')`：工具结果回喂成感知（本体感/痛觉/观察弧）；
+- `ctx.get('schedule')`：主动性用 DSH 日程服务跨轮唤醒，带限流与去重；
+- `ctx.effect`：跟随宿主生命周期清理 sidecar 与心跳。
+
+完整说明见 [`docs/DSH_PLUGIN_ECOSYSTEM.md`](docs/DSH_PLUGIN_ECOSYSTEM.md)。
+注意与 **dsh-go 原生插件**（`$DSH_HOME/dsh-go/plugins/`，影响手机 App 界面）是两套机制，本仓库只做 Host 插件。
+
 ## v0.4：Cognitive Kernel 接线（P0-P4）
 
 2026-12 起，插件不再只跑自己的 sidecar 状态，而是把 **LAAP Cognitive Kernel 0.2.0**
