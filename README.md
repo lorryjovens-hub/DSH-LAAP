@@ -169,3 +169,9 @@ node test_host.mjs                    # L2 插件宿主
 
 `vendor/laap_kernel/` 是 LAAP Cognitive Kernel 0.2.0 的副本（Apache 2.0，见 NOTICE）：
 纯标准库、事件溯源、身份账本、治理与安全 RSI。只做了 import 前缀重写，逻辑未改。
+
+---
+
+[![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
+
+如果这个插件对你有用，欢迎在 GitHub 上给它一个 ★；在 DSH 插件生态里它属于 **Host 插件**（`cordis.patch.yml` bundle patch），不是 dsh-go 原生插件。

@@ -21,5 +21,15 @@
     "bundle": {
       "patch": "./cordis.patch.yml"
     }
-  }
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "cordis",
+    "laap",
+    "ai-companion",
+    "inner-life",
+    "agent-self-model",
+    "cognition-kernel"
+  ]
 }
