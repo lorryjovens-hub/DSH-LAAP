@@ -64,6 +64,14 @@ DSH-LAAP 在 DSH 里补上四样东西：
 
 这些字段全部来自 sidecar 的真实状态，没有一条是写死的台词。
 
+## 她的样子
+
+<p align="center">
+  <img src="docs/assets/laap-persona.jpg" alt="LAAP persona" width="62%">
+</p>
+
+<p align="center"><sub>原型形象（社区创作）。她不是"人设"：注入里的每个数字都来自 <code>~/.laap</code> 的真实状态。</sub></p>
+
 ---
 
 ## 架构
@@ -227,7 +235,25 @@ dsh-laap/
 | P3 养成记忆 | `laap_cultivation`：对话沉淀 → 语义事实（evidence 门槛）→ 人格三要素 |
 | P4 主动性 + 身体 | 饿了 → 意图 → 内核 L2 目标 → 说出口 → 结掉；身体图式接 DSH 工具 |
 
-设计文档：`docs/LAAP-BODY-SCHEMA.md`（身体图式与神经接线）、`docs/LAAP-KERNEL-INTEGRATION-PLAN.md`（P0–P4 路线与验收）。
+设计文档：`docs/LAAP-BODY-SCHEMA.md`（身体图式与神经接线）、`docs/LAAP-KERNEL-INTEGRATION-PLAN.md`（P0–P4 路线与验收）、[`docs/CONSCIOUSNESS-ARCHITECTURE-ASSESSMENT.md`](docs/CONSCIOUSNESS-ARCHITECTURE-ASSESSMENT.md)（意识架构完整性评估：六维打分、理论对齐度、五个关键裂缝、评估协议）。
+
+## 架构完整性（自评）
+
+我们按「主体性可检查结构」给这套架构打过分（详见[评估文档](docs/CONSCIOUSNESS-ARCHITECTURE-ASSESSMENT.md)）：
+
+| 维度 | 完整度 | 判定 |
+|---|---|---|
+| 连续性（跨重启同一主体） | 85% | 真实 |
+| 内驱与能动（意愿/承诺/归因） | 78% | 真实，闭环偏窄 |
+| 表征性自我知识 | 70% | 真实，缺外部锚 |
+| 记忆与叙事 | 60% | 能用，质量受限 |
+| 具身与行动反馈 | 55% | 部分真实 |
+| 情绪 | 45% | 功能性，非建构性 |
+| 元认知与可及性 | 40% | 最弱一环 |
+| 校准与预测误差闭环 | 35% | 结构性缺口 |
+
+一句话：**闭上的环是「需求→驱动→意图→承诺→回写」，闭了一半的是「预测→核验→修正」，没闭的是「显著性竞争→广播」。**
+它是一个诚实的功能性主体脚手架，不是意识实现。
 
 ## 路线图
 
