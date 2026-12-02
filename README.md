@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="license">
   <img src="https://img.shields.io/badge/python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="python">
   <img src="https://img.shields.io/badge/node-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="node">
-  <img src="https://img.shields.io/badge/version-0.4.0-brightgreen?style=flat-square" alt="version">
+  <img src="https://img.shields.io/badge/version-0.5.0-brightgreen?style=flat-square" alt="version">
 </p>
 
 **DSH-LAAP 是一个 DeepSeek Harness（DSH）的 Cordis Host 插件**：它把 LAAP（Living Agent Application Protocol，活体智能体协议）的认知内核接进 DSH 的 agent 循环，让模型在会话之间拥有**连续的内在状态**——会饿、会在意、会承诺、会记得自己做过什么、也会承认自己不确定。
@@ -117,6 +117,26 @@ flowchart LR
 - **元认知**：检出确认偏差/锚定/情绪化/过度自信/推理不足；`self_assess` 遇不确定会承认边界。
 - **主动性（可关）**：默认每 6h 最多一次，可用 `initiativeEveryMs: 0` 完全关闭；说了什么由模型决定，何时说由需求决定。
 
+## 闭环（v0.5.0）
+
+v0.4.0 之前只有「需求→驱动→意图→承诺→回写」这一条环是闭的。v0.5.0 把其余四条补上：
+
+| 环 | 实现 | 测试 |
+|---|---|---|
+| **预测—核验—修正** | `laap_predict.py`：`tools/pre-execute` 事前记录预期概率，`tools/result` 事后算 Brier/惊讶度，回写自我模型校准与需求 | `test_predict.py` |
+| **外部真值** | `laap_eval.py`：文件类工具比哈希/大小（嘴上说写了但盘上没变＝假成功），shell 类读真实退出码；无独立证据时**拒绝下结论** | `test_eval.py` |
+| **巩固质量** | 最长频繁子串替代 2-gram：`塔可夫斯基` 不再被切成 `塔可/可夫/斯基` | `test_memory_quality.py` |
+| **离线分段演化** | 关机后按小时分段补算需求剥夺 + 按时间线补跑巩固/遗忘（睡眠期整理）+ 归来摘要 | `test_offline.py` |
+| **显著性竞争** | `laap_workspace.py`：需求缺口/承诺/意图/工作记忆/痛觉/校准误差竞争 top-k 注入，落选有记录、重复项被抑制 | `test_workspace.py` |
+
+```bash
+python sidecar/test_predict.py        # 预测环
+python sidecar/test_eval.py           # 外部真值
+python sidecar/test_workspace.py      # 显著性竞争
+python sidecar/test_offline.py        # 离线演化
+python sidecar/test_memory_quality.py # 巩固质量
+```
+
 ## 快速开始
 
 ### 依赖
@@ -154,6 +174,12 @@ python sidecar/test_brain.py
 python sidecar/test_kernel_adapter.py
 python sidecar/test_cultivation.py
 python sidecar/test_body.py
+# v0.5 闭环：预测 / 真值 / 竞争 / 离线 / 巩固质量
+python sidecar/test_predict.py
+python sidecar/test_eval.py
+python sidecar/test_workspace.py
+python sidecar/test_offline.py
+python sidecar/test_memory_quality.py
 
 # L2 插件宿主（假 Cordis 上下文）
 node test_host.mjs
@@ -162,7 +188,7 @@ node test_host.mjs
 python scripts/metrics.py
 ```
 
-六套测试全部 PASS 才算装好；体检指标样本不足时会如实标注，不会编数。
+十一套测试全部 PASS 才算装好；体检指标样本不足时会如实标注，不会编数。
 
 ## 工具
 
@@ -258,6 +284,11 @@ dsh-laap/
 ## 路线图
 
 - [x] 状态持久化与跨重启续接
+- [x] 预测—核验—修正环（事前预测 + Brier + 校准回写）
+- [x] 外部真值（独立复核文件/退出码，不自评）
+- [x] 显著性竞争工作空间（候选池 + top-k + 抑制）
+- [x] 离线分段演化（按小时补算 + 睡眠期巩固 + 归来摘要）
+- [x] 巩固质量（最长频繁子串，专有名词不碎）
 - [x] 内驱闭环 + 承诺台账 + 自传体自我
 - [x] 认知内核影子 → 状态接管 → 反馈回写
 - [x] 身体图式（11 能力 / 四感 / 恢复策略）

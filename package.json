@@ -1,9 +1,9 @@
 {
   "name": "@local/laap-lifeform",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
-  "description": "Persistent LAAP inner life for DSH: setpoint PSI needs, drive→intention→commitment loop, autobiographical self-model, working memory, consolidation and forgetting, bridged from the laap-AGI Python engines.",
+  "description": "Persistent LAAP inner life for DSH: setpoint PSI needs, drive→intention→commitment loop, prediction–verification–correction with external ground truth, salience workspace, offline segmented evolution, autobiographical self-model and memory consolidation, bridged from the laap-AGI Python engines.",
   "exports": {
     ".": "./index.js",
     "./locale/*.json": "./locale/*.json",

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import math
+import re
 import time
 from pathlib import Path
 from collections import deque
@@ -51,6 +52,68 @@ def tokens(text: str, limit: int = 12) -> List[str]:
         if len(seen) >= limit:
             break
     return seen
+
+
+CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_+#.-]{2,}")
+
+# 额外的高频无信息短语（整段常见搭配），避免它们被当成"概念"
+STOP_PHRASES = set(STOP_TOKENS) | {
+    "用户说", "我做了", "这个", "那个", "什么", "怎么", "可以", "就是", "不是",
+    "还是", "然后", "因为", "所以", "现在", "已经", "一个", "我们", "你们",
+    "他们", "自己", "没有", "知道", "觉得", "时候", "问题", "工具", "成功",
+    "失败", "今天", "明天", "昨天", "一些", "这样", "那样", "如果", "但是",
+    "而且", "以及", "还有", "帮我", "帮我写", "告诉我", "看一下", "你觉得",
+}
+
+
+def frequent_phrases(
+    texts: List[str],
+    min_support: int = 3,
+    min_len: int = 2,
+    max_len: int = 12,
+    limit: int = 24,
+) -> List[Tuple[str, int]]:
+    """找"最长频繁子串"（不是 2-gram 碎片）。
+
+    做法：先统计 2..max_len 的所有 CJK 子串支持度，再按长度从长到短保留，
+    被更长且支持度足够的串包含的短串丢弃。这样重复出现的专有名词
+    （塔可夫斯基）会整体成概念，而不是被切成 塔可/可夫/斯基。
+    英文按词保留，同样要求支持度。
+    """
+    support: Dict[str, int] = {}
+    sample: Dict[str, str] = {}
+    for text in texts:
+        raw = str(text or "")
+        for run in CJK_RUN_RE.findall(raw):
+            upper = min(max_len, len(run))
+            for length in range(min_len, upper + 1):
+                for start in range(0, len(run) - length + 1):
+                    piece = run[start : start + length]
+                    support[piece] = support.get(piece, 0) + 1
+                    if piece not in sample:
+                        sample[piece] = raw[:80]
+        for word in WORD_RE.findall(raw):
+            key = word.lower()
+            support[key] = support.get(key, 0) + 1
+            if key not in sample:
+                sample[key] = raw[:80]
+
+    candidates = {
+        piece: count
+        for piece, count in support.items()
+        if count >= min_support and piece.lower() not in STOP_PHRASES
+    }
+    kept: List[Tuple[str, int]] = []
+    for piece in sorted(candidates, key=lambda x: (-len(x), -candidates[x])):
+        if piece.lower() in STOP_PHRASES:
+            continue
+        if any(piece in longer and longer != piece for longer, _ in kept):
+            continue
+        kept.append((piece, candidates[piece]))
+        if len(kept) >= limit:
+            break
+    return kept
 
 
 class WorkingMemory:
@@ -120,14 +183,14 @@ class MemoryExt:
     def consolidate(self, now: Optional[float] = None, window: int = 120, min_support: int = 3) -> Dict[str, Any]:
         now = now or time.time()
         episodes = list(getattr(self.episodic, "episodes", []))[-window:]
-        support: Dict[str, List[str]] = {}
+        contents: List[str] = []
         for trace in episodes:
             try:
-                content = str(getattr(trace, "content", "") or "")
+                contents.append(str(getattr(trace, "content", "") or ""))
             except Exception:  # noqa: BLE001
                 continue
-            for token in tokens(content):
-                support.setdefault(token, []).append(content[:100])
+        # G3：用「最长频繁子串」代替 2-gram 碎片，专有名词不再被切碎
+        phrases = frequent_phrases(contents, min_support=min_support, limit=24)
 
         added_concepts = 0
         added_facts = 0
@@ -136,20 +199,20 @@ class MemoryExt:
         except Exception:  # noqa: BLE001
             concepts = {}
 
-        for token, samples in support.items():
-            if len(samples) < min_support or token in concepts:
-                continue
-            if len(token) > 8:
+        for phrase, count in phrases:
+            if phrase in concepts:
                 continue
             try:
                 self.semantic.encode_concept(
-                    token,
-                    f"反复出现于 {len(samples)} 段经历，例如：{samples[0][:60]}",
+                    phrase,
+                    f"反复出现于 {count} 段经历（最长频繁子串），例如：{contents[0][:60]}"
+                    if contents
+                    else f"反复出现 {count} 次",
                     category="auto",
-                    attributes={"support": len(samples), "learned_at": now},
+                    attributes={"support": count, "learned_at": now, "source": "frequent_phrase"},
                 )
                 added_concepts += 1
-                self.auto_concepts.append(token)
+                self.auto_concepts.append(phrase)
             except Exception:  # noqa: BLE001
                 continue
 

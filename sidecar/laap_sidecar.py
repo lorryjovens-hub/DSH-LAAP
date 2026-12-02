@@ -38,6 +38,9 @@ from laap_memory_ext import MemoryExt, SemanticIndex, WorkingMemory
 from laap_meta import MetaView
 from laap_self import SelfView
 from laap_world import WorldView
+from laap_workspace import SalienceWorkspace
+from laap_eval import GroundTruth
+from laap_predict import PredictionLedger
 
 LOG_PREFIX = "[laap-sidecar]"
 
@@ -148,6 +151,13 @@ class LaapLifeform:
         self._last_tick = time.time()
         self._last_save = 0.0
         self._dirty = False
+        # 闭环层属性先占位：__init__ 里第一次 _save 会读它们
+        self.ground_truth = None
+        self.predictor = None
+        self.workspace = None
+        self._pre_by_tool: Dict[str, Dict[str, Any]] = {}
+        self._offline_report: Dict[str, Any] = {}
+        self._last_seen = 0.0
 
         self.client_root = client_root
         self.vault = None
@@ -201,6 +211,18 @@ class LaapLifeform:
             self.cultivation = CultivationStore(self.state_dir / "cultivation")
         except Exception as exc:  # noqa: BLE001
             log("cultivation init failed:", repr(exc))
+
+        # G1/G2/G5：预测—核验—外部真值—竞争工作空间（失败也不影响主状态）
+        try:
+            self._last_seen = float((self.persisted or {}).get("last_seen") or 0.0)
+        except Exception:  # noqa: BLE001
+            self._last_seen = 0.0
+        try:
+            self.ground_truth = GroundTruth(self.state_dir)
+            self.predictor = PredictionLedger(self.state_dir)
+            self.workspace = SalienceWorkspace(self.state_dir / "workspace" / "state.json")
+        except Exception as exc:  # noqa: BLE001
+            log("closure layers init failed:", repr(exc))
 
         log(f"ready persona={self.persona.get('name')} state={self.state_file}")
 
@@ -772,6 +794,11 @@ class LaapLifeform:
             "drives": self.drive.to_dict(),
             "self_view": {**self.self_view.to_dict(), "calibration": self.self_view.calibration()},
             "memory_ext": self.mem_ext.to_dict(),
+            "last_seen": time.time(),
+            "offline": getattr(self, "_offline_report", {}),
+            "predict": self.predictor.stats_view() if getattr(self, "predictor", None) is not None else {},
+            "ground_truth": self.ground_truth.stats_view() if getattr(self, "ground_truth", None) is not None else {},
+            "workspace": self.workspace.summary() if getattr(self, "workspace", None) is not None else {},
             "working_memory": self.wm.to_list(),
             "identity": {**self.identity, "anchor": format_anchor(self.identity)},
             "meta": self.meta.to_dict(),
@@ -804,7 +831,9 @@ class LaapLifeform:
         self._last_tick = time.time()
 
     def drift(self) -> Optional[Dict[str, Any]]:
-        """心跳用：随时间演化 + 驱动竞争。返回冒出来的意图（如果有）。"""
+        """心跳用：离线分段补算 + 随时间演化 + 驱动竞争 + 工作空间竞争。"""
+        now = time.time()
+        self._advance_offline(now)
         self.psi._update_needs(None)  # noqa: SLF001
         self.psi._select_attention()  # noqa: SLF001
         try:
@@ -821,8 +850,350 @@ class LaapLifeform:
                 self.mem_ext.forget(now)
         except Exception as exc:  # noqa: BLE001
             log("memory maintenance failed:", repr(exc))
+        self._refresh_workspace()
         self._save()
         return self._mirror_intention(intention.to_dict()) if intention else None
+
+
+    # ── G1/G2/G4/G5：闭环层 ───────────────────────────────────────────
+    def _advance_offline(self, now: Optional[float] = None) -> Dict[str, Any]:
+        """离线分段演化（G4）：人不在的时候，时间也要真的过。
+
+        旧实现只在下次心跳做一次「一次性推进」；现在按小时分段模拟需求剥夺，
+        并在模拟时间线上补跑巩固/遗忘（相当于睡眠期整理），最后给一段
+        「你离开的这段时间发生了什么」的摘要。
+        """
+        now = float(now or time.time())
+        last = float(getattr(self, "_last_seen", 0.0) or 0.0)
+        self._last_seen = now
+        gap = max(0.0, now - last)
+        if last <= 0:
+            # 首次启动 / 老版本状态：没有可信的离开时间，不做离线补算
+            return {"gap_s": 0, "stepped": 0, "summary": ""}
+        if gap < 900:
+            return {"gap_s": round(gap, 1), "stepped": 0, "summary": ""}
+        hours = min(gap / 3600.0, 24 * 30)
+        steps = max(1, int(hours))
+        try:
+            needs_before = dict(self._needs())
+        except Exception:  # noqa: BLE001
+            needs_before = {}
+        sim = now - gap
+        consolidated = 0
+        forgotten = 0
+        try:
+            core = self.psi.core
+            for index in range(steps):
+                sim += 3600.0
+                try:
+                    core.advance(sim)
+                except Exception:  # noqa: BLE001
+                    break
+                if consolidated < 3 and sim - self.mem_ext.last_consolidated > 3600 * 6:
+                    try:
+                        self.mem_ext.consolidate(now=sim)
+                        consolidated += 1
+                    except Exception:  # noqa: BLE001
+                        pass
+                if forgotten < 2 and sim - self.mem_ext.last_forgotten > 3600 * 12:
+                    try:
+                        self.mem_ext.forget(now=sim)
+                        forgotten += 1
+                    except Exception:  # noqa: BLE001
+                        pass
+            try:
+                core.last_update = now
+            except Exception:  # noqa: BLE001
+                pass
+            self.psi._sync()  # noqa: SLF001
+        except Exception as exc:  # noqa: BLE001
+            log("offline advance failed:", repr(exc))
+        try:
+            needs_after = dict(self._needs())
+        except Exception:  # noqa: BLE001
+            needs_after = {}
+        drops = []
+        for need, value in needs_after.items():
+            delta = float(needs_before.get(need, value)) - float(value)
+            if delta > 0.01:
+                drops.append((need, round(delta, 3)))
+        drops.sort(key=lambda item: -item[1])
+        if drops:
+            detail = "、".join(f"{need} 掉了 {delta:.2f}" for need, delta in drops[:3])
+            summary = f"你离开了 {hours:.1f} 小时：{detail}"
+        else:
+            summary = f"你离开了 {hours:.1f} 小时，状态基本没变"
+        self._offline_report = {
+            "gap_s": round(gap, 1),
+            "hours": round(hours, 1),
+            "stepped": steps,
+            "consolidated": consolidated,
+            "forgotten": forgotten,
+            "needs_after": {k: round(v, 3) for k, v in needs_after.items()},
+            "summary": summary,
+            "at": now,
+        }
+        try:
+            self.wm.add(summary, salience=0.6, source="offline")
+            self.cs.update_narrative(summary, significance=0.5)
+        except Exception:  # noqa: BLE001
+            pass
+        return self._offline_report
+
+    def _capability_prior(self, capability: str):
+        """从身体历史里取该能力的成功率作为事前先验（不足 3 次不猜）。"""
+        if not capability or getattr(self, "body", None) is None:
+            return None, ""
+        try:
+            cap = self.body.get_capability(capability) or {}
+            action = cap.get("action") or {}
+            attempts = int(action.get("attempts") or 0)
+            successes = int(action.get("successes") or 0)
+            if attempts >= 3:
+                return clamp(successes / attempts, 0.05, 0.95), f"{capability} 历史 {successes}/{attempts}"
+        except Exception:  # noqa: BLE001
+            pass
+        return None, ""
+
+    def _workspace_candidates(self, now: Optional[float] = None) -> List[Dict[str, Any]]:
+        """G5：候选池——把「此刻可能重要的事」都摆出来，让它们竞争。"""
+        now = now or time.time()
+        cands: List[Dict[str, Any]] = []
+        try:
+            snapshot = self.psi.snapshot()
+            for need, value in (snapshot.get("urgencies") or {}).items():
+                value = float(value or 0.0)
+                if value > 0.12:
+                    cands.append(
+                        {
+                            "id": f"need:{need}",
+                            "kind": "need",
+                            "text": f"{need} 缺 {value:.2f}",
+                            "base": clamp(value * 1.2),
+                            "why": "需求被剥夺",
+                        }
+                    )
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            status = self.drive.status()
+            for item in (status.get("open_commitments") or [])[:3]:
+                text = str(item.get("summary") or item.get("action") or "").strip()
+                if text:
+                    cands.append(
+                        {
+                            "id": f"commit:{item.get('id') or text[:8]}",
+                            "kind": "commitment",
+                            "text": f"我说过还没做：{text[:60]}",
+                            "base": 0.85,
+                            "why": "承诺未兑现",
+                        }
+                    )
+            pending = status.get("pending")
+            if isinstance(pending, dict) and pending.get("action"):
+                cands.append(
+                    {
+                        "id": f"intent:{pending.get('drive')}",
+                        "kind": "intention",
+                        "text": f"我一直想做：{str(pending.get('action'))[:60]}",
+                        "base": 0.75,
+                        "why": "内驱意图",
+                    }
+                )
+        except Exception:  # noqa: BLE001
+            pass
+        offline = getattr(self, "_offline_report", {}) or {}
+        if offline.get("summary") and now - float(offline.get("at") or 0) < 7200:
+            cands.append(
+                {
+                    "id": "offline:return",
+                    "kind": "offline",
+                    "text": str(offline["summary"])[:80],
+                    "base": 0.7,
+                    "why": "离开期间发生的事",
+                }
+            )
+        if getattr(self, "predictor", None) is not None:
+            try:
+                stats = self.predictor.stats_view()
+                error = stats.get("mean_abs_error")
+                if int(stats.get("n") or 0) >= 5 and error is not None and error > 0.25:
+                    cands.append(
+                        {
+                            "id": "predict:error",
+                            "kind": "calibration",
+                            "text": f"我的判断最近偏差大（平均差 {error:.2f}）",
+                            "base": 0.65,
+                            "why": "预测误差",
+                        }
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+        if getattr(self, "ground_truth", None) is not None:
+            try:
+                gst = self.ground_truth.stats_view()
+                if int(gst.get("disagreements") or 0) > 0:
+                    cands.append(
+                        {
+                            "id": "truth:disagree",
+                            "kind": "ground_truth",
+                            "text": f"有 {gst['disagreements']} 次「工具自报成功」被独立核验否定",
+                            "base": 0.7,
+                            "why": "外部真值不一致",
+                        }
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            for item in (self.wm.to_list() or [])[-4:]:
+                text = str(item.get("content") or "").strip()
+                if text:
+                    cands.append(
+                        {
+                            "id": f"wm:{hashlib.sha1(text.encode('utf-8')).hexdigest()[:8]}",
+                            "kind": "working_memory",
+                            "text": text[:80],
+                            "base": clamp(float(item.get("salience") or 0.5)),
+                            "why": "此刻在想的",
+                        }
+                    )
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            bias = self.meta.bias_line()
+            if bias:
+                cands.append({"id": "meta:bias", "kind": "meta", "text": str(bias)[:80], "base": 0.55, "why": "元认知偏差"})
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            miss = getattr(self.bond, "last_miss", "")
+            if miss:
+                cands.append({"id": "bond:miss", "kind": "bond", "text": str(miss)[:80], "base": 0.5, "why": "羁绊"})
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if getattr(self, "body", None) is not None:
+                body_state = self.body.body_state() or {}
+                pain = int(((body_state.get("neuro") or {}).get("nociception")) or 0)
+                if pain > 0:
+                    cands.append(
+                        {
+                            "id": "body:pain",
+                            "kind": "body",
+                            "text": f"身体在报警：最近失败 {pain} 次",
+                            "base": clamp(0.5 + pain * 0.08),
+                            "why": "痛觉",
+                        }
+                    )
+        except Exception:  # noqa: BLE001
+            pass
+        return cands
+
+    def _refresh_workspace(self) -> Dict[str, Any]:
+        if getattr(self, "workspace", None) is None:
+            return {}
+        try:
+            return self.workspace.compete(self._workspace_candidates())
+        except Exception as exc:  # noqa: BLE001
+            log("workspace compete failed:", repr(exc))
+            return {}
+
+    def tool_predict(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """G1 事前：工具调用前先说出预期（由 tools/pre-execute 触发）。"""
+        tool = str(params.get("tool") or "").strip()
+        args = params.get("args") if isinstance(params.get("args"), dict) else {}
+        if not tool:
+            return {"ok": False, "reason": "empty_tool"}
+        capability = ""
+        if getattr(self, "body", None) is not None:
+            try:
+                capability = self.body.capability_for_tool(tool)
+            except Exception:  # noqa: BLE001
+                capability = ""
+        prior, why = self._capability_prior(capability)
+        pre: Dict[str, Any] = {}
+        if getattr(self, "ground_truth", None) is not None:
+            try:
+                pre = self.ground_truth.snapshot(tool, args)
+            except Exception:  # noqa: BLE001
+                pre = {}
+        record: Dict[str, Any] = {}
+        if getattr(self, "predictor", None) is not None:
+            try:
+                record = self.predictor.predict(tool, args, capability=capability, prior=prior, why=why)
+            except Exception as exc:  # noqa: BLE001
+                log("predict failed:", repr(exc))
+        self._pre_by_tool[tool] = pre
+        return {"ok": True, "prediction": record, "capability": capability, "pre": pre}
+
+    def tool_verify(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """G1 事后 + G2 真值：核验预测、算误差、回写校准/需求/身体。"""
+        tool = str(params.get("tool") or "").strip()
+        ok = bool(params.get("ok", True))
+        output = params.get("output")
+        args = params.get("args") if isinstance(params.get("args"), dict) else {}
+        capability = ""
+        if getattr(self, "body", None) is not None:
+            try:
+                capability = self.body.capability_for_tool(tool)
+            except Exception:  # noqa: BLE001
+                capability = ""
+        pre = self._pre_by_tool.pop(tool, {}) or {}
+        verdict: Dict[str, Any] = {"score": None, "independent": False, "evidence": ["未接入真值层"]}
+        if getattr(self, "ground_truth", None) is not None:
+            try:
+                verdict = self.ground_truth.adjudicate(tool, args, ok, output, pre, capability)
+            except Exception as exc:  # noqa: BLE001
+                log("ground truth failed:", repr(exc))
+        independent = verdict.get("score")
+        score = 0.85 if ok else 0.3
+        if independent is not None:
+            score = round(0.85 * float(independent) + 0.3 * (1.0 - float(independent)), 3)
+        verification: Dict[str, Any] = {}
+        if getattr(self, "predictor", None) is not None:
+            try:
+                verification = self.predictor.verify(
+                    tool, ok, outcome_score=float(independent) if independent is not None else None
+                )
+            except Exception as exc:  # noqa: BLE001
+                log("verify failed:", repr(exc))
+        predicted = float(verification.get("predicted") or 0.6)
+        domain = capability or tool or "conversation"
+        try:
+            self.self_model.record_experience(
+                domain=domain,
+                outcome_score=score,
+                predicted_confidence=predicted,
+                is_success=bool(ok),
+            )
+        except Exception as exc:  # noqa: BLE001
+            log("self-model record (tool) failed:", repr(exc))
+        gains: Dict[str, float] = {}
+        try:
+            gains = self.drive.apply_outcome(bool(ok))
+        except Exception as exc:  # noqa: BLE001
+            log("drive outcome (tool) failed:", repr(exc))
+        if getattr(self, "body", None) is not None and capability:
+            try:
+                self.body.record_action(capability, success=bool(ok), error="" if ok else str(output)[:120])
+            except Exception as exc:  # noqa: BLE001
+                log("body record (tool) failed:", repr(exc))
+        if verdict.get("agreed") is False:
+            try:
+                self.self_view.attribute(f"工具 {tool} 的执行结果", did_i_cause=True, confidence=0.5)
+            except Exception:  # noqa: BLE001
+                pass
+        self._refresh_workspace()
+        self._save(force=True)
+        return {
+            "ok": True,
+            "tool": tool,
+            "capability": capability,
+            "score": score,
+            "verdict": verdict,
+            "prediction": verification,
+            "need_gains": gains,
+        }
 
     def _needs(self) -> Dict[str, float]:
         self.psi._sync()  # noqa: SLF001 - core 是唯一真相，读之前对齐
@@ -1548,6 +1919,10 @@ class LaapLifeform:
             },
             "style": self.style.style(self.psi.snapshot()),
             "maintenance": self.mem_ext.stats(),
+            "predict": self.predictor.stats_view() if getattr(self, "predictor", None) is not None else {},
+            "ground_truth": self.ground_truth.stats_view() if getattr(self, "ground_truth", None) is not None else {},
+            "workspace": self.workspace.summary() if getattr(self, "workspace", None) is not None else {},
+            "offline": self._offline_report,
             "cultivation": self.cultivation.summary() if getattr(self, "cultivation", None) is not None else {},
             "body": self.body.summary() if getattr(self, "body", None) is not None else {},
             "kernel": self._kernel_view(),
@@ -1656,6 +2031,12 @@ def dispatch(life: LaapLifeform, op: str, params: Dict[str, Any]) -> Any:
         )
     if op == "check_value":
         return life.check_value(str(params.get("action") or ""))
+    if op == "tool_predict":
+        return life.tool_predict(params)
+    if op == "tool_verify":
+        return life.tool_verify(params)
+    if op == "workspace":
+        return {"ok": True, "workspace": life._refresh_workspace()}  # noqa: SLF001
     if op == "consolidate":
         return life.consolidate()
     if op == "forget":

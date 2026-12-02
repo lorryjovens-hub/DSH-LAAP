@@ -86,6 +86,24 @@ function formatState(state) {
     `自模型：${self.actions ?? 0} 次行动，成功率 ${Math.round((self.success_rate ?? 0) * 100)}%，自我效能 ${self.self_efficacy ?? '—'}`,
   )
   if (Array.isArray(self.skills) && self.skills.length) lines.push(`技能：${self.skills.join('、')}`)
+  const ws = state.workspace ?? {}
+  if (Array.isArray(ws.items) && ws.items.length) {
+    lines.push(`此刻最显著：${ws.items.slice(0, 3).map((i) => `${i.text}（${i.why || i.kind}）`).join('；')}`)
+  }
+  const pred = state.predict ?? {}
+  if (pred.n) {
+    lines.push(
+      `预测校准：${pred.n} 次事前预测，平均偏差 ${pred.mean_abs_error ?? '—'}（Brier ${pred.mean_brier ?? '—'}，技巧分 ${pred.skill ?? '—'}）`,
+    )
+  }
+  const gt = state.ground_truth ?? {}
+  if (gt.n) {
+    lines.push(
+      `外部真值：${gt.independent ?? 0} 次独立核验，一致率 ${gt.agreement ?? '—'}，不一致 ${gt.disagreements ?? 0} 次`,
+    )
+  }
+  const offline = state.offline ?? {}
+  if (offline.summary) lines.push(`离线演化：${offline.summary}`)
   const core = state.core ?? {}
   if (core.urgencies && typeof core.urgencies === 'object') {
     const urgent = Object.entries(core.urgencies)
@@ -794,6 +812,27 @@ export function apply(ctx, config) {
           const rate = b.success_rate === null || b.success_rate === undefined ? '样本不足' : `${Math.round(b.success_rate * 100)}%`
           lines.push(`我的身体：${b.capabilities} 种能力，最近 ${b.neuro?.proprioception ?? 0} 次动作（成功率 ${rate}），接线 ${b.wiring_count ?? 0} 条`)
         }
+        // G5：显著性竞争的结果（为什么这一轮注意到这些）
+        const ws = state.workspace ?? {}
+        if (Array.isArray(ws.items) && ws.items.length) {
+          const top = ws.items.slice(0, 3).map((i) => `${i.text}（${i.why || i.kind}）`)
+          lines.push(`此刻最显著：${top.join('；')}`)
+        }
+        // G1/G2：预测准不准、外部核验有没有打脸
+        const pred = state.predict ?? {}
+        if (pred.n >= 3 && pred.mean_abs_error !== null && pred.mean_abs_error !== undefined) {
+          lines.push(
+            `我的判断：${pred.n} 次事前预测，平均偏差 ${Number(pred.mean_abs_error).toFixed(2)}（技巧分 ${pred.skill ?? '—'}）`,
+          )
+        }
+        const gt = state.ground_truth ?? {}
+        if (gt.independent && gt.disagreements) {
+          lines.push(`外部核验：${gt.independent} 次独立复核，其中 ${gt.disagreements} 次与我的自报不一致`)
+        }
+        const offline = state.offline ?? {}
+        if (offline.summary && offline.at && Date.now() / 1000 - Number(offline.at) < 6 * 3600) {
+          lines.push(`我离开时：${offline.summary}`)
+        }
         if (state.identity?.anchor) lines.push(`身份锚：${state.identity.anchor}`)
         const user = state.user ?? {}
         if (user.available && user.summary) lines.push(`我认识的你：${String(user.summary).slice(0, 120)}`)
@@ -820,12 +859,45 @@ export function apply(ctx, config) {
     if (text) perceive(text, 'user')
   })
 
+  // G1 事前：工具调用前先说出预期（DSH 的 tools/pre-execute 是 waterfall）
+  ctx.on('tools/pre-execute', async (exec, next) => {
+    if (cfg.perceiveToolResults) {
+      try {
+        const toolName = String(exec?.name ?? '')
+        if (toolName && !toolName.startsWith('laap_')) {
+          const args = exec?.input ?? exec?.args ?? exec?.parameters ?? {}
+          // 本地 sidecar，正常毫秒级；极端情况不拖住工具调用
+          await Promise.race([
+            client.request('tool_predict', { tool: toolName, args }).catch(() => undefined),
+            new Promise((resolve) => setTimeout(resolve, 300)),
+          ])
+        }
+      } catch (error) {
+        log(`tool predict failed: ${error.message}`)
+      }
+    }
+    return next()
+  })
+
   ctx.on('tools/result', (exec, result) => {
     if (!cfg.perceiveToolResults) return
     const toolName = String(exec?.name ?? '')
     if (!toolName || toolName.startsWith('laap_')) return
-    const status = result?.isError ? '失败' : '成功'
-    perceive(`工具 ${toolName} ${status}`, 'tool')
+    const ok = !result?.isError
+    let output = ''
+    try {
+      output = typeof result?.content === 'string' ? result.content : JSON.stringify(result?.content ?? result ?? '').slice(0, 2000)
+    } catch {
+      output = ''
+    }
+    const args = exec?.input ?? exec?.args ?? exec?.parameters ?? {}
+    client
+      .request('tool_verify', { tool: toolName, ok, output: String(output ?? '').slice(0, 2000), args })
+      .then((payload) => {
+        if (payload?.verdict?.agreed === false) log(`工具 ${toolName}：自报与独立核验不一致`)
+        if (payload?.prediction?.brier !== undefined) log(`工具 ${toolName}：预测误差 ${payload.prediction.brier}`)
+      })
+      .catch((error) => log(`tool verify failed: ${error.message}`))
   })
 
   // Heartbeat -----------------------------------------------------------
