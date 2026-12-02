@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "LAAP inner life",
+    "description": "Gives the agent persistent LAAP inner state — PSI needs, emotion, memory, self-model and reflection — with laap_state, laap_recall, laap_remember and laap_reflect tools."
+  }
+}

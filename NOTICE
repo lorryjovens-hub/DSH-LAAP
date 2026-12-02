@@ -1,0 +1,11 @@
+dsh-laap — LAAP 数字生命插件（DSH / Cordis Host 插件）
+
+本仓库包含两部分：
+
+1. 插件本体（index.js、sidecar/*.py、test_host.mjs、scripts/ 等）：
+   © LAAP / lorryjovens-hub
+
+2. vendor/laap_kernel/：LAAP Cognitive Kernel 0.2.0 的 vendored 副本，
+   命名空间改为 laap_kernel.agi 以避免与 laap-AGI 的 laap 包冲突。
+   原始项目：https://github.com/lorryjovens-hub/laap-AGI（Apache License 2.0）
+   保留原样，仅做 import 前缀重写；不声明任何额外授权。

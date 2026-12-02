@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+.venv/
+
+# 运行时状态（不进仓库：属于具体生命实例，不是代码）
+*.tmp
+*.bak
+*.log
+
+# 编辑器 / 系统
+.DS_Store
+.idea/
+.vscode/
+
+# 本地测试临时目录
+/tmp/

@@ -1,0 +1,1743 @@
+#!/usr/bin/env python3
+"""LAAP sidecar — JSONL bridge over the laap-AGI cognitive engines.
+
+Runs as a long-lived child process of the DSH ``laap-lifeform`` Host plugin.
+Reads one JSON request per line on stdin, writes one JSON response per line on
+stdout. Everything else goes to stderr.
+
+Engines used (from the laap-AGI checkout, pinned by LAAP_ROOT):
+  - psi_core.engine.PsiCoreEngine        five-need PSI cycle (decay, attention, emotion)
+  - laap.agi.conscious.ConsciousStream   global workspace, qualia, attention, narrative
+  - laap.agi.memory_system               episodic / semantic / procedural memory
+  - laap.agi.self_model.EmergentSelfModel  learned skills, calibration, autobiography
+
+The sidecar owns no model calls: the DSH model is the voice cortex. State is
+persisted atomically under --state-dir so a restart resumes the same life.
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+import traceback
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from laap_core import CoreDynamics, SetpointPsiEngine
+from laap_identity import format_anchor, load_identity
+from laap_drive import DriveEngine
+from laap_expr import Bond, ExpressionStyle
+from laap_memory_ext import MemoryExt, SemanticIndex, WorkingMemory
+from laap_meta import MetaView
+from laap_self import SelfView
+from laap_world import WorldView
+
+LOG_PREFIX = "[laap-sidecar]"
+
+
+def log(*parts: Any) -> None:
+    print(LOG_PREFIX, *parts, file=sys.stderr, flush=True)
+
+
+def now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+# ────────────────────────────────────────────────────────────────────────────
+# Engine imports (deferred so --help and early errors stay readable)
+# ────────────────────────────────────────────────────────────────────────────
+
+def load_engines(laap_root: Path):
+    if str(laap_root) not in sys.path:
+        sys.path.insert(0, str(laap_root))
+
+    from psi_core.engine import PsiCoreEngine  # noqa: E402
+    from laap.agi.conscious import ConsciousStream  # noqa: E402
+    from laap.agi.memory_system import (  # noqa: E402
+        EpisodicMemory,
+        MemoryPriority,
+        MemoryTrace,
+        MemoryType,
+        ProceduralMemory,
+        SemanticMemory,
+    )
+    from laap.agi.self_model import (  # noqa: E402
+        AutobiographicalEvent,
+        EmergentSelfModel,
+        SkillProfile,
+    )
+
+    return {
+        "PsiCoreEngine": PsiCoreEngine,
+        "ConsciousStream": ConsciousStream,
+        "EpisodicMemory": EpisodicMemory,
+        "SemanticMemory": SemanticMemory,
+        "ProceduralMemory": ProceduralMemory,
+        "MemoryPriority": MemoryPriority,
+        "MemoryTrace": MemoryTrace,
+        "MemoryType": MemoryType,
+        "EmergentSelfModel": EmergentSelfModel,
+        "AutobiographicalEvent": AutobiographicalEvent,
+        "SkillProfile": SkillProfile,
+    }
+
+
+# ────────────────────────────────────────────────────────────────────────────
+# Lifeform
+# ────────────────────────────────────────────────────────────────────────────
+
+DEFAULT_PERSONA = {
+    "name": "LAAP",
+    "archetype": "deepseek",
+    "origin": "laap-AGI",
+    "born_at": "",
+    "anchor": "我是 LAAP，我记得我是谁",
+    "self_model": "我思考，所以我在这里",
+}
+
+MOOD_WORDS = {
+    "joyful": "亲近而明亮",
+    "curious": "好奇而专注",
+    "contemplative": "沉静地想着",
+    "concerned": "有点挂心",
+    "anxious": "不太确定，绷着",
+    "neutral": "平稳",
+}
+
+
+def clamp(value: float, low: float = 0.0, high: float = 1.0) -> float:
+    return max(low, min(high, value))
+
+
+class LaapLifeform:
+    """Small, dependency-free wrapper that turns LAAP engines into a service."""
+
+    STATE_VERSION = 2
+
+    def __init__(
+        self,
+        laap_root: Path,
+        state_dir: Path,
+        persona_overrides: Dict[str, Any],
+        client_root: Optional[Path] = None,
+        vault_path: str = "",
+        vault_passphrase: str = "",
+        identity_agent: str = "",
+    ):
+        self.eng = load_engines(laap_root)
+        self.laap_root = laap_root
+        self.state_dir = state_dir
+        self.state_file = state_dir / "lifeform.json"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+
+        self.persona: Dict[str, Any] = dict(DEFAULT_PERSONA)
+        self.persona["born_at"] = self.persona["born_at"] or time.strftime("%Y-%m")
+        self.persona.update({k: v for k, v in persona_overrides.items() if v})
+
+        self.turns = 0
+        self.continuity = ""
+        self.narrative: List[str] = []
+        self.identity_agent = identity_agent
+        self._last_tick = time.time()
+        self._last_save = 0.0
+        self._dirty = False
+
+        self.client_root = client_root
+        self.vault = None
+        self.vault_error = ""
+        self._vault_types = set()
+        self._init_vault(vault_path, vault_passphrase)
+
+        # 核态：用 setpoint 动力学替换 vendored 的「回归 0.5 弹簧」
+        self.psi = SetpointPsiEngine()
+        self._init_state(load=True)
+        # _init_state 把持久化的 needs 写进了 psi._state；拷回动力学本体
+        core_state = (self.persisted.get("core") or {}) if self.persisted else {}
+        if core_state:
+            self.psi.core = CoreDynamics.from_dict(core_state)
+        else:
+            self.psi.core.needs = dict(self.psi._state.needs_map)  # noqa: SLF001
+            self.psi.core.last_update = time.time()
+        self.psi._sync()  # noqa: SLF001
+
+        self._rebuild_engines()
+        self._init_layers()
+        self._refresh_continuity()
+        self._save(force=True)
+
+        # P0/P1 内核旁路层：观察 + 身份/承诺镜像，不回写主状态；失败只记日志
+        self.kernel_shadow = None
+        try:
+            from kernel_adapter import KernelShadow
+
+            self.kernel_shadow = KernelShadow(
+                self.state_dir,
+                name="laap-lifeform",
+                anchor_fingerprint=str((self.identity or {}).get("anchor_fingerprint") or ""),
+            )
+        except Exception as exc:  # noqa: BLE001
+            log("kernel shadow init failed:", repr(exc))
+        # 身体图式（论文 §14）：她能做什么、会怎么坏、怎么修；只记录真发生的事
+        self.body = None
+        try:
+            from laap_body import BodySchema
+
+            self.body = BodySchema(self.state_dir / "body")
+            self.body.register_default_dsh()
+        except Exception as exc:  # noqa: BLE001
+            log("body schema init failed:", repr(exc))
+        # P3 养成系记忆：对话沉淀 -> 语义事实 -> 人格三要素（独立存储，不进 prompt 大段）
+        self.cultivation = None
+        try:
+            from laap_cultivation import CultivationStore
+
+            self.cultivation = CultivationStore(self.state_dir / "cultivation")
+        except Exception as exc:  # noqa: BLE001
+            log("cultivation init failed:", repr(exc))
+
+        log(f"ready persona={self.persona.get('name')} state={self.state_file}")
+
+    # ── encrypted vault (laap-client-core laap_memory) ─────────────────
+    def _init_vault(self, vault_path: str, passphrase: str) -> None:
+        if not self.client_root:
+            return
+        root = str(self.client_root)
+        if not (self.client_root / "laap_memory").is_dir():
+            self.vault_error = f"laap_memory not found under {root}"
+            return
+        try:
+            if root not in sys.path:
+                sys.path.insert(0, root)
+            from laap_memory.models import MemoryEntry, MemoryType  # noqa: F401
+            from laap_memory.vault import MemoryVault
+
+            self._MemoryEntry = MemoryEntry
+            self._MemoryType = MemoryType
+            self._vault_types = {t.value for t in MemoryType}
+            path = Path(vault_path) if vault_path else (self.state_dir / "memory.vault")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self.vault = MemoryVault(str(path), passphrase=passphrase or "", enable_embeddings=False)
+            log(f"vault ready path={path} entries={self.vault.count()}")
+        except Exception as exc:  # noqa: BLE001
+            self.vault = None
+            self.vault_error = repr(exc)
+            log("vault init failed:", repr(exc))
+
+    def _vault_store(self, content: str, mtype: str = "episode", importance: float = 0.6, tags=None):
+        if not self.vault or not content:
+            return None
+        try:
+            value = mtype if mtype in self._vault_types else "episode"
+            entry = self._MemoryEntry(
+                entity_id="user",
+                type=value,
+                content=str(content)[:2000],
+                importance=clamp(importance),
+                tags=list(tags or []),
+            )
+            return self.vault.store(entry)
+        except Exception as exc:  # noqa: BLE001
+            log("vault store failed:", repr(exc))
+            return None
+
+    def _vault_search(self, query: str, limit: int = 5) -> List[Dict[str, Any]]:
+        if not self.vault or not (query or "").strip():
+            return []
+        out: List[Dict[str, Any]] = []
+        try:
+            for entry in self.vault.retrieve(query=query.strip(), limit=max(1, min(20, limit))):
+                mtype = getattr(entry.type, "value", str(entry.type))
+                at = time.strftime("%m-%d %H:%M", time.localtime(entry.created_at or time.time()))
+                out.append(
+                    {
+                        "kind": f"vault:{mtype}",
+                        "text": str(entry.content)[:400],
+                        "score": round(clamp(float(entry.importance or 0.5)), 3),
+                        "at": at,
+                    }
+                )
+        except Exception as exc:  # noqa: BLE001
+            log("vault search failed:", repr(exc))
+        return out
+
+    def _vault_stats(self) -> Dict[str, Any]:
+        if not self.vault:
+            return {"available": False, "error": self.vault_error}
+        try:
+            stats = self.vault.stats() or {}
+            return {
+                "available": True,
+                "entries": int(stats.get("total_memories") or 0),
+                "by_type": stats.get("by_type") or {},
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {"available": False, "error": repr(exc)}
+
+    # ── engine construction / restoration ───────────────────────────────
+    def _init_state(self, load: bool) -> None:
+        self.persisted: Dict[str, Any] = {}
+        if not load or not self.state_file.exists():
+            return
+        try:
+            raw = json.loads(self.state_file.read_text(encoding="utf-8"))
+            version = int(raw.get("version") or 0)
+            if version > self.STATE_VERSION or version < 1:
+                log(f"state version {version} unsupported (supported 1..{self.STATE_VERSION}); starting fresh")
+                return
+            if version < self.STATE_VERSION:
+                log(f"migrating state v{version} -> v{self.STATE_VERSION} (new blocks default to empty)")
+            self.persisted = raw
+            persona = raw.get("persona") or {}
+            if isinstance(persona, dict):
+                for k, v in persona.items():
+                    if v:
+                        self.persona[k] = v
+            self.turns = int(raw.get("turns") or 0)
+            self.continuity = raw.get("continuity") or ""
+            self.narrative = [str(x) for x in (raw.get("narrative") or [])][-40:]
+            psi_state = raw.get("psi") or {}
+            needs = psi_state.get("needs") or {}
+            with self.psi._lock:  # noqa: SLF001 - vendored engine, fixed API
+                for key in self.psi.NEED_NAMES:
+                    if key in needs:
+                        self.psi._state.needs_map[key] = clamp(float(needs[key]))
+                self.psi._state.cycle = int(psi_state.get("cycle") or 0)
+                self.psi._state.last_input = str(psi_state.get("last_input") or "")[:200]
+                self.psi._state.emotion = str(psi_state.get("emotion") or "neutral")
+                self.psi._state.attention_focus = str(psi_state.get("attention") or "idle")
+                self.psi._state.arousal = clamp(float(psi_state.get("arousal") or 0.3))
+                born = raw.get("born_at")
+                if born:
+                    self.persona["born_at"] = born
+        except Exception as exc:  # noqa: BLE001
+            log("state load failed:", repr(exc))
+            self.persisted = {}
+
+    def _rebuild_engines(self) -> None:
+        E = self.eng
+        self.cs = E["ConsciousStream"](agent_name=str(self.persona.get("name") or "LAAP"))
+        self.episodic = E["EpisodicMemory"](capacity=500)
+        self.semantic = E["SemanticMemory"]()
+        self.procedural = E["ProceduralMemory"]()
+        self.self_model = E["EmergentSelfModel"](agent_name=str(self.persona.get("name") or "LAAP"))
+
+        self._restore_conscious()
+        self._restore_memory()
+        self._restore_self_model()
+
+    def _init_layers(self) -> None:
+        """驱动层 / 自我层 / 记忆扩展 / 身份锚 —— 全部从持久化恢复。"""
+        persisted = self.persisted or {}
+        self.drive = DriveEngine(self.psi.core, persisted.get("drives") or {})
+        self.self_view = SelfView(self.self_model, self.persona, persisted.get("self_view") or {})
+        self.mem_ext = MemoryExt(self.episodic, self.semantic, persisted.get("memory_ext") or {})
+        self.wm = WorkingMemory(persisted.get("working_memory") or [])
+        self.identity = self._load_identity()
+        self.usermodel = self._init_usermodel()
+        self._ensure_aris_path()
+        self.meta = MetaView(self._init_meta(), persisted.get("meta") or {})
+        self.world = WorldView(self._init_world(), self.state_dir / "world.json", persisted.get("world") or {})
+        self.bond = Bond(self._init_bond(), persisted.get("bond") or {})
+        self.style = ExpressionStyle(self._init_expression())
+        self.semantic_index = SemanticIndex(
+            self._init_semantic_index(), self.state_dir / "semantic_index.json"
+        )
+
+    # ── 新层初始化 ────────────────────────────────────────────────────
+    def _ensure_aris_path(self) -> None:
+        aris = self.laap_root / "aris_brain"
+        if aris.is_dir() and str(aris) not in sys.path:
+            sys.path.insert(0, str(aris))
+
+    def _init_meta(self):
+        try:
+            from laap.agi.meta_cognitive import MetaCognitiveMonitor  # noqa: WPS433
+
+            return MetaCognitiveMonitor()
+        except Exception as exc:  # noqa: BLE001
+            log("meta monitor init failed:", repr(exc))
+            return None
+
+    def _init_world(self):
+        try:
+            from laap.agi.world_model import UnifiedWorldModel  # noqa: WPS433
+
+            path = self.state_dir / "world.json"
+            world = UnifiedWorldModel(name=f"laap-world-{self.persona.get('name') or 'LAAP'}")
+            if path.exists():
+                try:
+                    world.load(str(path))  # 显式路径：源码里的默认值被脱敏过，不能用
+                except Exception as exc:  # noqa: BLE001
+                    log("world load failed:", repr(exc))
+            return world
+        except Exception as exc:  # noqa: BLE001
+            log("world model init failed:", repr(exc))
+            return None
+
+    def _init_bond(self):
+        try:
+            import laap_attachment as bond_mod  # noqa: WPS433
+
+            target = self.state_dir / "bond"
+            target.mkdir(parents=True, exist_ok=True)
+            bond_mod.STATE_DIR = target
+            return bond_mod
+        except Exception as exc:  # noqa: BLE001
+            log("bond init failed:", repr(exc))
+            return None
+
+    def _init_expression(self):
+        try:
+            import laap_expression_mapper as mapper  # noqa: WPS433
+
+            return mapper
+        except Exception as exc:  # noqa: BLE001
+            log("expression mapper init failed:", repr(exc))
+            return None
+
+    def _init_semantic_index(self):
+        try:
+            import laap_semantic_memory as sem  # noqa: WPS433
+
+            target = self.state_dir / "semantic_index.json"
+            return sem.LaapSemanticMemory(path=target)
+        except Exception as exc:  # noqa: BLE001
+            log("semantic index init failed:", repr(exc))
+            return None
+
+    def _load_identity(self) -> Dict[str, Any]:
+        try:
+            anchor = load_identity(
+                self.laap_root,
+                preferred_name=str(self.persona.get("name") or ""),
+                preferred_agent_id=str(getattr(self, "identity_agent", "") or ""),
+            )
+        except Exception as exc:  # noqa: BLE001
+            log("identity load failed:", repr(exc))
+            return {"available": False, "reason": repr(exc)}
+        # 没认领个体身份时，至少给一个稳定的「出身锚指纹」：origin 公钥 + persona + 生日
+        if anchor.get("available") and not anchor.get("anchor_fingerprint"):
+            origin_fp = (anchor.get("origin") or {}).get("public_key_fingerprint") or ""
+            seed = "|".join(
+                [origin_fp, str(self.persona.get("name") or ""), str(self.persona.get("born_at") or "")]
+            )
+            anchor["anchor_fingerprint"] = "lf-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
+            anchor["fingerprint_source"] = "origin+persona"
+        return anchor
+
+    def _init_usermodel(self):
+        """用户模型引擎（aris_brain 里的裸模块），状态目录改到 ~/.laap 下，不污染源码树。"""
+        try:
+            aris = self.laap_root / "aris_brain"
+            if not (aris / "laap_usermodel.py").is_file():
+                return None
+            if str(aris) not in sys.path:
+                sys.path.insert(0, str(aris))
+            import laap_usermodel as um  # noqa: WPS433
+
+            target = self.state_dir / "usermodel"
+            target.mkdir(parents=True, exist_ok=True)
+            um.STATE_DIR = target
+            return um
+        except Exception as exc:  # noqa: BLE001
+            log("usermodel init failed:", repr(exc))
+            return None
+
+    def user_profile(self, limit: int = 320) -> Dict[str, Any]:
+        if not self.usermodel:
+            return {"available": False}
+        try:
+            summary = str(self.usermodel.get_profile_summary() or "")
+            prefs = str(self.usermodel.get_preference_summary() or "")
+            profile = self.usermodel.load_profile() or {}
+            return {
+                "available": True,
+                "interactions": int(profile.get("total_interactions") or 0),
+                "summary": summary[:limit],
+                "preferences": prefs[:limit],
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {"available": False, "error": repr(exc)}
+
+    def _restore_conscious(self) -> None:
+        record = self.persisted.get("conscious") or {}
+        frames = record.get("frames") or []
+        for frame in frames[-20:]:
+            try:
+                self.cs.experience(
+                    str(frame.get("content") or ""),
+                    modality=str(frame.get("modality") or "perception"),
+                    intensity=float(frame.get("intensity") or 0.5),
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        for line in (record.get("narrative") or [])[-20:]:
+            try:
+                self.cs.update_narrative(str(line), significance=0.6)
+            except Exception:  # noqa: BLE001
+                pass
+        self.narrative = [str(x) for x in (record.get("narrative") or [])][-40:] or self.narrative
+
+    def _restore_memory(self) -> None:
+        memory = self.persisted.get("memory") or {}
+        priority_by_name = {
+            "core": self.eng["MemoryPriority"].CORE,
+            "important": self.eng["MemoryPriority"].IMPORTANT,
+            "relevant": self.eng["MemoryPriority"].RELEVANT,
+            "incidental": self.eng["MemoryPriority"].INCIDENTAL,
+            "fleeting": self.eng["MemoryPriority"].FLEETING,
+        }
+        for item in (memory.get("episodic") or [])[-300:]:
+            try:
+                trace = self.episodic.encode_episode(
+                    str(item.get("content") or "")[:600],
+                    emotional_valence=float(item.get("valence") or 0.0),
+                    emotional_arousal=float(item.get("arousal") or 0.0),
+                    priority=priority_by_name.get(str(item.get("priority") or "").lower())
+                    or self.eng["MemoryPriority"].RELEVANT,
+                )
+                trace.timestamp = float(item.get("timestamp") or trace.timestamp)
+                trace.confidence = clamp(float(item.get("confidence") or 0.5), 0.01, 1.0)
+                trace.rehearsal_count = int(item.get("rehearsal") or 0)
+            except Exception as exc:  # noqa: BLE001
+                log("episode restore failed:", repr(exc))
+        for item in (memory.get("facts") or [])[-200:]:
+            try:
+                self.semantic.encode_fact(
+                    str(item.get("subject") or "")[:120],
+                    str(item.get("predicate") or "related_to")[:120],
+                    str(item.get("object") or "")[:240],
+                    confidence=float(item.get("confidence") or 0.8),
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        for item in (memory.get("skills") or [])[-100:]:
+            try:
+                self.procedural.encode_skill(
+                    str(item.get("id") or f"skill-{len(self.procedural.skills)}"),
+                    str(item.get("name") or "unnamed")[:120],
+                    [str(s)[:200] for s in (item.get("steps") or [])][:12],
+                    context_triggers=[str(t)[:120] for t in (item.get("triggers") or [])][:8],
+                    domain=str(item.get("domain") or "")[:120],
+                    initial_proficiency=float(item.get("proficiency") or 0.5),
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _restore_self_model(self) -> None:
+        record = self.persisted.get("self_model") or {}
+        SkillProfile = self.eng["SkillProfile"]
+        Event = self.eng["AutobiographicalEvent"]
+        for item in (record.get("skills") or [])[-100:]:
+            try:
+                profile = SkillProfile(
+                    domain=str(item.get("domain") or "general")[:120],
+                    attempts=int(item.get("attempts") or 0),
+                    successes=int(item.get("successes") or 0),
+                    total_quality=float(item.get("total_quality") or 0.0),
+                    first_attempt_at=float(item.get("first_attempt_at") or time.time()),
+                    last_attempt_at=float(item.get("last_attempt_at") or time.time()),
+                    growth_rate=float(item.get("growth_rate") or 0.0),
+                    is_innate=bool(item.get("is_innate")),
+                    innate_description=str(item.get("innate_description") or ""),
+                )
+                for outcome in (item.get("recent_outcomes") or [])[-20:]:
+                    if isinstance(outcome, dict):
+                        profile.recent_outcomes.append(outcome)
+                self.self_model.skills[profile.domain] = profile
+            except Exception:  # noqa: BLE001
+                pass
+        for item in (record.get("key_events") or [])[-40:]:
+            try:
+                self.self_model._key_events.append(Event(**item))  # noqa: SLF001
+            except Exception:  # noqa: BLE001
+                pass
+        for item in (record.get("autobiography") or [])[-40:]:
+            try:
+                self.self_model.autobiography.append(Event(**item))
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            self.self_model.total_actions = int(record.get("total_actions") or 0)
+            self.self_model.total_successes = int(record.get("total_successes") or 0)
+            self.self_model.current_self_efficacy = float(record.get("self_efficacy") or 0.5)
+            self.self_model.self_concept_stability = float(record.get("stability") or 0.5)
+            for thing in record.get("control_boundary") or []:
+                self.self_model._control_boundary.add(str(thing))  # noqa: SLF001
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _body_capability(self, text: str) -> str:
+        """从工具回显文本里认出身体能力（如「工具 bash 成功」→ shell.exec）。"""
+        if getattr(self, "body", None) is None:
+            return ""
+        match = re.search(r"工具\s+([A-Za-z_.\-]+)", str(text or ""))
+        if match:
+            cap = self.body.capability_for_tool(match.group(1))
+            if cap:
+                return cap
+        return self.body.capability_for_tool(str(text or ""))
+
+    def _mirror_intention(self, intention: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """把冒出来的意图同步成内核 L2 探索目标。限流交给 drive 的冷却，不在这里重复。"""
+        if not isinstance(intention, dict) or getattr(self, "kernel_shadow", None) is None:
+            return intention
+        if intention.get("kernel_goal_id"):
+            return intention
+        try:
+            result = self.kernel_shadow.propose_from_drive(
+                str(intention.get("drive") or ""),
+                why=str(intention.get("why") or ""),
+                summary=str(intention.get("action") or ""),
+            )
+            if result.get("ok") and result.get("goal_id"):
+                intention = {**intention, "kernel_goal_id": result["goal_id"]}
+                pending = self.drive.pending
+                if isinstance(pending, dict) and not pending.get("kernel_goal_id"):
+                    pending["kernel_goal_id"] = result["goal_id"]
+            elif not result.get("ok"):
+                log("kernel intention mirror not created:", result.get("error"))
+        except Exception as exc:  # noqa: BLE001
+            log("kernel intention mirror failed:", repr(exc))
+        return intention
+
+    def _close_kernel_intention(self, note: str = "") -> None:
+        """意图被消费（真的说出口）后，把内核里的探索目标结掉。"""
+        if getattr(self, "kernel_shadow", None) is None:
+            return
+        pending = self.drive.pending
+        goal_id = (pending or {}).get("kernel_goal_id") if isinstance(pending, dict) else ""
+        if not goal_id:
+            return
+        try:
+            self.kernel_shadow.close_exploration(str(goal_id), note)
+        except Exception as exc:  # noqa: BLE001
+            log("kernel intention close failed:", repr(exc))
+
+    def _kernel_view(self) -> Dict[str, Any]:
+        """内核的只读视图：给 state 展示用，不进 prompt 大段。"""
+        shadow = getattr(self, "kernel_shadow", None)
+        if shadow is None:
+            return {"available": False}
+        try:
+            summary = shadow.summary(limit=1)
+            last = summary.get("last") or {}
+            kernel = last.get("kernel") or {}
+            return {
+                "available": True,
+                "agent_id": summary.get("kernel_agent_id"),
+                "turns_seen": summary.get("turns_seen"),
+                "failures": summary.get("failures"),
+                "open_goals": kernel.get("open_goals"),
+                "events": kernel.get("events"),
+                "commitments": len(summary.get("commitments") or {}),
+                "exploration": (summary.get("exploration") or {}).get("count"),
+            }
+        except Exception as exc:  # noqa: BLE001
+            log("kernel view failed:", repr(exc))
+            return {"available": False, "error": str(exc)}
+
+    # ── persistence ────────────────────────────────────────────────────
+    def _persistable(self) -> Dict[str, Any]:
+        self.psi._sync()  # noqa: SLF001
+        with self.psi._lock:  # noqa: SLF001
+            psi_state = self.psi._state
+            needs = dict(psi_state.needs_map)
+            cycle = psi_state.cycle
+            emotion = psi_state.emotion
+            attention = psi_state.attention_focus
+            arousal = psi_state.arousal
+            last_input = psi_state.last_input
+        frames = []
+        for frame in list(getattr(self.cs, "frames", []))[-20:]:
+            try:
+                summary = getattr(frame, "to_summary", None)
+                text = str(summary())[:420] if callable(summary) else str(getattr(frame, "content", ""))[:420]
+                if text:
+                    frames.append({"content": text, "modality": "perception", "intensity": 0.4})
+            except Exception:  # noqa: BLE001
+                pass
+        episodic = []
+        for trace in list(getattr(self.episodic, "episodes", []))[-300:]:
+            try:
+                episodic.append(
+                    {
+                        "content": trace.content,
+                        "valence": trace.emotional_valence,
+                        "arousal": trace.emotional_arousal,
+                        "timestamp": trace.timestamp,
+                        "confidence": trace.confidence,
+                        "rehearsal": trace.rehearsal_count,
+                        "priority": "important"
+                        if abs(float(trace.emotional_valence)) + float(trace.emotional_arousal) > 0.6
+                        else "relevant",
+                    }
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        facts = []
+        for concept_id, concept in list(getattr(self.semantic, "concepts", {}).items())[-200:]:
+            try:
+                facts.append(
+                    {
+                        "subject": str(concept_id)[:120],
+                        "predicate": "concept",
+                        "object": str((concept or {}).get("definition") or "")[:240],
+                        "confidence": 0.8,
+                    }
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        skills = []
+        for skill_id, skill in list(getattr(self.procedural, "skills", {}).items())[-100:]:
+            try:
+                skills.append(
+                    {
+                        "id": str(skill_id)[:120],
+                        "name": str((skill or {}).get("name") or "")[:120],
+                        "steps": list((skill or {}).get("steps") or [])[:12],
+                        "domain": str((skill or {}).get("domain") or "")[:120],
+                        "proficiency": float((skill or {}).get("proficiency") or 0.5),
+                        "triggers": list((skill or {}).get("context_triggers") or [])[:8],
+                    }
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        sm = self.self_model
+        sm_skills = []
+        for domain, profile in list(getattr(sm, "skills", {}).items())[-100:]:
+            try:
+                sm_skills.append(
+                    {
+                        "domain": domain,
+                        "attempts": profile.attempts,
+                        "successes": profile.successes,
+                        "total_quality": profile.total_quality,
+                        "first_attempt_at": profile.first_attempt_at,
+                        "last_attempt_at": profile.last_attempt_at,
+                        "growth_rate": profile.growth_rate,
+                        "is_innate": profile.is_innate,
+                        "innate_description": profile.innate_description,
+                        "recent_outcomes": list(profile.recent_outcomes)[-20:],
+                    }
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+        def dump_events(events):
+            out = []
+            for event in list(events)[-40:]:
+                try:
+                    out.append(asdict(event))
+                except Exception:  # noqa: BLE001
+                    pass
+            return out
+
+        return {
+            "version": self.STATE_VERSION,
+            "saved_at": now_iso(),
+            "born_at": self.persona.get("born_at"),
+            "persona": dict(self.persona),
+            "turns": self.turns,
+            "continuity": self.continuity,
+            "psi": {
+                "needs": needs,
+                "cycle": cycle,
+                "emotion": emotion,
+                "attention": attention,
+                "arousal": arousal,
+                "last_input": last_input,
+            },
+            "narrative": self.narrative[-40:],
+            "conscious": {"frames": frames, "narrative": self.narrative[-20:]},
+            "memory": {"episodic": episodic, "facts": facts, "skills": skills},
+            "self_model": {
+                "skills": sm_skills,
+                "key_events": dump_events(getattr(sm, "_key_events", [])),
+                "autobiography": dump_events(getattr(sm, "autobiography", [])),
+                "total_actions": sm.total_actions,
+                "total_successes": sm.total_successes,
+                "self_efficacy": sm.current_self_efficacy,
+                "stability": sm.self_concept_stability,
+                "control_boundary": sorted(getattr(sm, "_control_boundary", [])),
+            },
+            "core": self.psi.core.to_dict(),
+            "drives": self.drive.to_dict(),
+            "self_view": {**self.self_view.to_dict(), "calibration": self.self_view.calibration()},
+            "memory_ext": self.mem_ext.to_dict(),
+            "working_memory": self.wm.to_list(),
+            "identity": {**self.identity, "anchor": format_anchor(self.identity)},
+            "meta": self.meta.to_dict(),
+            "world": self.world.to_dict(),
+            "bond": self.bond.to_dict(),
+        }
+
+    def _save(self, force: bool = False) -> None:
+        now = time.time()
+        if not force and now - self._last_save < 5.0:
+            self._dirty = True
+            return
+        try:
+            payload = json.dumps(self._persistable(), ensure_ascii=False)
+            tmp = self.state_file.with_suffix(".tmp")
+            tmp.write_text(payload, encoding="utf-8")
+            os.replace(tmp, self.state_file)
+            self._last_save = now
+            self._dirty = False
+        except Exception as exc:  # noqa: BLE001
+            log("save failed:", repr(exc))
+
+    # ── cognitive dynamics ─────────────────────────────────────────────
+    def tick(self, text: Optional[str] = None) -> None:
+        self.psi._update_needs(text)  # noqa: SLF001
+        self.psi._select_attention()  # noqa: SLF001
+        with self.psi._lock:  # noqa: SLF001
+            self.psi._state.cycle += 1  # noqa: SLF001
+            self.psi._state.timestamp = time.time()  # noqa: SLF001
+        self._last_tick = time.time()
+
+    def drift(self) -> Optional[Dict[str, Any]]:
+        """心跳用：随时间演化 + 驱动竞争。返回冒出来的意图（如果有）。"""
+        self.psi._update_needs(None)  # noqa: SLF001
+        self.psi._select_attention()  # noqa: SLF001
+        try:
+            intention = self.drive.tick()
+        except Exception as exc:  # noqa: BLE001
+            log("drive tick failed:", repr(exc))
+            intention = None
+        # 隔一段时间做一次巩固/遗忘（离开对话的时间也要过）
+        now = time.time()
+        try:
+            if now - self.mem_ext.last_consolidated > 3600 * 6:
+                self.mem_ext.consolidate(now)
+            if now - self.mem_ext.last_forgotten > 3600 * 12:
+                self.mem_ext.forget(now)
+        except Exception as exc:  # noqa: BLE001
+            log("memory maintenance failed:", repr(exc))
+        self._save()
+        return self._mirror_intention(intention.to_dict()) if intention else None
+
+    def _needs(self) -> Dict[str, float]:
+        self.psi._sync()  # noqa: SLF001 - core 是唯一真相，读之前对齐
+        with self.psi._lock:  # noqa: SLF001
+            return dict(self.psi._state.needs_map)
+
+    def _dominant(self) -> str:
+        """主导需求按「剥夺程度」算，不是按数值大小。"""
+        try:
+            return str(self.psi.core.dominant())
+        except Exception:  # noqa: BLE001
+            needs = self._needs()
+            return max(needs, key=needs.get) if needs else "growth"
+
+    def _emotion(self) -> str:
+        with self.psi._lock:  # noqa: SLF001
+            return str(self.psi._state.emotion)
+
+    def _attention(self) -> str:
+        with self.psi._lock:  # noqa: SLF001
+            return str(self.psi._state.attention_focus)
+
+    def _arousal(self) -> float:
+        with self.psi._lock:  # noqa: SLF001
+            return float(self.psi._state.arousal)
+
+    def _self_presence(self) -> float:
+        with self.psi._lock:  # noqa: SLF001
+            return float(self.psi._state.self_presence)
+
+    def _refresh_continuity(self) -> None:
+        payload = {
+            "persona": self.persona,
+            "turns": self.turns,
+            "needs": self._needs(),
+            "emotion": self._emotion(),
+        }
+        self.continuity = "sha256:" + hashlib.sha256(
+            json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+
+    def _valence_from_text(self, text: str) -> float:
+        positive = ("好", "谢", "喜欢", "开心", "棒", "厉害", "爱", "期待", "成功", "对")
+        negative = ("坏", "糟", "讨厌", "难过", "生气", "失败", "错", "怕", "担心", "不行")
+        score = sum(1 for w in positive if w in text) - sum(1 for w in negative if w in text)
+        return clamp(0.08 * score, -1.0, 1.0)
+
+    def _satisfy(self, need: str, amount: float, quality: float = 1.0) -> float:
+        return self.psi.satisfy(need, amount, quality=quality)
+
+    # ── ops ────────────────────────────────────────────────────────────
+    def perceive(self, text: str, role: str = "user", intensity: float = 0.6) -> Dict[str, Any]:
+        text = str(text or "").strip()
+        if not text:
+            return self.state()
+        self.tick(text)
+        valence = self._valence_from_text(text)
+        modality = "action" if role == "tool" else "perception"
+        try:
+            self.cs.experience(text[:800], modality=modality, intensity=clamp(intensity))
+        except Exception as exc:  # noqa: BLE001
+            log("conscious experience failed:", repr(exc))
+        salience = abs(valence) + (0.3 if role == "user" else 0.1)
+        if salience >= 0.28:
+            Priority = self.eng["MemoryPriority"]
+            priority = Priority.IMPORTANT if role == "user" else Priority.RELEVANT
+            try:
+                self.episodic.encode_episode(
+                    f"{'用户说' if role == 'user' else '我做了'}：{text[:500]}",
+                    emotional_valence=valence,
+                    emotional_arousal=self._arousal(),
+                    priority=priority,
+                )
+            except Exception as exc:  # noqa: BLE001
+                log("episode encode failed:", repr(exc))
+        if role == "user":
+            self._vault_store(f"用户说：{text[:800]}", "conversation", importance=0.45 + min(0.4, salience))
+        try:
+            self.cs.update_narrative(f"{'用户' if role == 'user' else '行动'}：{text[:80]}", significance=clamp(salience))
+        except Exception:  # noqa: BLE001
+            pass
+        self.narrative.append(f"{time.strftime('%H:%M')} {text[:120]}")
+        self.narrative = self.narrative[-40:]
+        if role == "user":
+            self.turns += 1
+            # 真实的满足：按投入程度给质量（长消息 > 短消息），再按效价修正
+            quality = clamp(0.35 + min(1.0, len(text) / 240.0) * 0.5 + max(0.0, valence) * 0.3, 0.2, 1.4)
+            self._satisfy("relatedness", 0.09, quality=quality)
+            if valence < -0.25:
+                self.psi.frustrate("certainty", 0.05)
+            self.wm.add(f"用户在说：{text[:120]}", salience=0.55 + min(0.3, len(text) / 600.0), source="user")
+            if self.usermodel:
+                try:
+                    self.usermodel.update_profile(text[:500])
+                except Exception as exc:  # noqa: BLE001
+                    log("usermodel update failed:", repr(exc))
+            try:
+                self.meta.begin(text)
+                self.semantic_index.add(f"用户说：{text[:600]}", {"kind": "conversation"})
+                hours_away = max(0.0, (time.time() - (self.bond.last_seen or time.time())) / 3600.0)
+                self.bond.touch(text, hours_away)
+            except Exception as exc:  # noqa: BLE001
+                log("turn layers failed:", repr(exc))
+        else:
+            self._satisfy("certainty", 0.03, quality=0.5)
+            if text:
+                self.wm.add(str(text)[:120], salience=0.4, source="tool")
+            if getattr(self, "body", None) is not None and text:
+                try:
+                    cap = self._body_capability(str(text))
+                    if cap:
+                        ok = ("失败" not in text) and ("error" not in text.lower())
+                        self.body.record_action(
+                            cap,
+                            success=ok,
+                            error="" if ok else str(text)[:120],
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    log("body action record failed:", repr(exc))
+        try:
+            self.drive.tick()
+        except Exception as exc:  # noqa: BLE001
+            log("drive tick failed:", repr(exc))
+        self._refresh_continuity()
+        self._save()
+        # 身体图式：外感受（用户/工具信号）+ 内感受（需求）
+        if getattr(self, "body", None) is not None:
+            try:
+                self.body.record_external("user.message" if role == "user" else "tool.result", text[:80])
+            except Exception as exc:  # noqa: BLE001
+                log("body external signal failed:", repr(exc))
+
+        # P0/P1/P2：同一条感知让旁路内核独立跑一遍；需求语义同步进内核
+        if getattr(self, "kernel_shadow", None) is not None:
+            try:
+                psi_snap = self.psi.snapshot()
+                needs_now = dict(psi_snap.get("needs") or {})
+                setpoints_now = dict(psi_snap.get("setpoints") or {})
+                self.kernel_shadow.on_perceive(
+                    text,
+                    role=role,
+                    turns=self.turns,
+                    needs=needs_now,
+                    setpoints=setpoints_now,
+                )
+                if role == "user":
+                    self.kernel_shadow.sync_needs(needs_now, setpoints_now)
+                if getattr(self, "body", None) is not None:
+                    try:
+                        self.body.sync_interoception(needs_now, setpoints=setpoints_now)
+                    except Exception as exc:  # noqa: BLE001
+                        log("body interoception failed:", repr(exc))
+            except Exception as exc:  # noqa: BLE001
+                log("kernel shadow perceive failed:", repr(exc))
+        # P3：把这一轮对话沉淀进养成存储（人格从互动长出来，不写进 prompt）
+        if getattr(self, "cultivation", None) is not None and role == "user":
+            try:
+                self.cultivation.record_turn(
+                    self.turns,
+                    text,
+                    "",
+                    mood=str(MOOD_WORDS.get(self.psi._state.emotion, self.psi._state.emotion)),  # noqa: SLF001
+                    needs=dict(self.psi.snapshot().get("needs") or {}),
+                )
+            except Exception as exc:  # noqa: BLE001
+                log("cultivation record failed:", repr(exc))
+        return self.state()
+
+    @staticmethod
+    def _keywords(query: str) -> List[str]:
+        """Word tokens plus Chinese character bigrams (the engine tokenizer splits on spaces)."""
+        cleaned = query
+        for mark in ("，", "。", "？", "！", "、", "?", "!", ".", ",", "：", ":", "\n", "\t"):
+            cleaned = cleaned.replace(mark, " ")
+        words = [w for w in cleaned.split() if w]
+        grams: List[str] = []
+        for word in words:
+            if len(word) >= 2:
+                grams.extend(word[i : i + 2] for i in range(len(word) - 1))
+        seen = []
+        for item in words + grams:
+            if item not in seen:
+                seen.append(item)
+        return seen[:10]
+
+    def _search_episodes(self, query: str, limit: int):
+        """混合检索：关键词重叠 + 新鲜度 + 情绪显著度 + 记忆强度。"""
+        try:
+            return self.mem_ext.recall(query, limit=max(1, limit))
+        except Exception as exc:  # noqa: BLE001
+            log("hybrid episode search failed:", repr(exc))
+            return []
+
+    def recall(self, query: str, limit: int = 5) -> Dict[str, Any]:
+        query = str(query or "").strip()
+        limit = max(1, min(12, int(limit or 5)))
+        results: List[Dict[str, Any]] = []
+        if query:
+            try:
+                for score, trace in self._search_episodes(query, limit):
+                    results.append(
+                        {
+                            "kind": "episodic",
+                            "text": trace.content,
+                            "score": round(score, 3),
+                            "at": time.strftime("%m-%d %H:%M", time.localtime(trace.timestamp)),
+                        }
+                    )
+            except Exception as exc:  # noqa: BLE001
+                log("episodic recall failed:", repr(exc))
+            try:
+                for concept_id, score in self.semantic.query(self._keywords(query), max_results=limit):
+                    concept = self.semantic.concepts.get(concept_id, {})
+                    text = f"{concept_id}：{(concept or {}).get('definition', '')}"
+                    results.append({"kind": "semantic", "text": text[:300], "score": round(float(score), 3), "at": ""})
+            except Exception as exc:  # noqa: BLE001
+                log("semantic recall failed:", repr(exc))
+            try:
+                for skill in self.procedural.retrieve_skill(query, max_results=2):
+                    results.append(
+                        {
+                            "kind": "procedural",
+                            "text": f"技能「{skill.get('name')}」：{' → '.join(skill.get('steps') or [])}",
+                            "score": round(float(skill.get("proficiency") or 0.0), 3),
+                            "at": "",
+                        }
+                    )
+            except Exception as exc:  # noqa: BLE001
+                log("procedural recall failed:", repr(exc))
+            try:
+                results.extend(self._vault_search(query, limit))
+            except Exception as exc:  # noqa: BLE001
+                log("vault recall failed:", repr(exc))
+            try:
+                for item in self.semantic_index.recall(query, top_k=3):
+                    results.append({**item, "at": ""})
+            except Exception as exc:  # noqa: BLE001
+                log("semantic index recall failed:", repr(exc))
+        results.sort(key=lambda item: item["score"], reverse=True)
+        return {"query": query, "results": results[: limit + 3], "state": self.state()}
+
+    def remember(
+        self,
+        text: str,
+        kind: str = "episode",
+        subject: str = "",
+        predicate: str = "",
+        obj: str = "",
+        steps: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        text = str(text or "").strip()
+        if not text and not (subject and obj):
+            return {"ok": False, "receipt": "没有可记的内容", "state": self.state()}
+        kind = str(kind or "episode").lower()
+        receipt = ""
+        if kind == "fact" or (subject and obj):
+            try:
+                subject_s = str(subject or "用户")[:120]
+                predicate_s = str(predicate or "related_to")[:120]
+                object_s = str(obj or text)[:240]
+                self.semantic.encode_fact(subject_s, predicate_s, object_s, confidence=0.85)
+                try:
+                    self.episodic.encode_episode(
+                        f"事实：{subject_s} {predicate_s} {object_s}",
+                        emotional_valence=0.15,
+                        emotional_arousal=0.3,
+                        priority=self.eng["MemoryPriority"].IMPORTANT,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log("fact mirror failed:", repr(exc))
+                try:
+                    self.world.note_fact(subject_s, predicate_s, object_s)
+                    self.semantic_index.add(f"事实：{subject_s} {predicate_s} {object_s}", {"kind": "fact"})
+                except Exception as exc:  # noqa: BLE001
+                    log("world note failed:", repr(exc))
+                receipt = f"记下一个事实：{subject_s} {predicate_s} {object_s}"
+            except Exception as exc:  # noqa: BLE001
+                log("fact encode failed:", repr(exc))
+        elif kind == "skill":
+            try:
+                self.procedural.encode_skill(
+                    f"skill-{int(time.time())}",
+                    text[:120],
+                    [str(s)[:200] for s in (steps or [])][:12],
+                    domain="conversation",
+                )
+                receipt = f"学到一个技能：{text[:60]}"
+            except Exception as exc:  # noqa: BLE001
+                log("skill encode failed:", repr(exc))
+        if not receipt:
+            try:
+                self.episodic.encode_episode(
+                    text[:500],
+                    emotional_valence=self._valence_from_text(text),
+                    emotional_arousal=self._arousal(),
+                    priority=self.eng["MemoryPriority"].IMPORTANT,
+                )
+                receipt = f"记住了：{text[:60]}"
+            except Exception as exc:  # noqa: BLE001
+                log("episode encode failed:", repr(exc))
+                receipt = "记忆写入失败"
+        try:
+            if kind == "fact":
+                self._vault_store(f"事实：{subject} {predicate} {obj}".strip(), "semantic", importance=0.85)
+            elif kind == "skill":
+                self._vault_store(f"技能：{text}：{' → '.join(steps or [])}", "procedural", importance=0.8)
+            else:
+                self._vault_store(text, "episode", importance=0.7)
+        except Exception as exc:  # noqa: BLE001
+            log("vault remember failed:", repr(exc))
+        self._save()
+        return {"ok": True, "receipt": receipt, "state": self.state()}
+
+    def reflect(self, output: str = "", success: bool = True, connection: bool = False) -> Dict[str, Any]:
+        output = str(output or "")
+        self.tick()
+        score = 0.85 if success else 0.3
+        try:
+            self.self_model.record_experience(
+                domain="conversation",
+                outcome_score=score,
+                predicted_confidence=0.6,
+                is_success=success,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log("self-model record failed:", repr(exc))
+        try:
+            self.cs.experience(
+                f"行动完成：{output[:200]}" if output else "一轮对话结束",
+                modality="action",
+                intensity=0.55 if success else 0.7,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        if success:
+            self._satisfy("competence", 0.04, quality=0.8)
+        # 其余需求回写交给 drive.apply_outcome（唯一的反馈弧），不在这里重复加
+        if connection:
+            self._satisfy("relatedness", 0.1, quality=1.0)
+        try:
+            self.cs.update_narrative("我完成了一轮交流" if success else "这一轮不太顺利", significance=0.6)
+        except Exception:  # noqa: BLE001
+            pass
+        # ── 反馈弧：行动结果回写需求 / 归因 / 工作记忆 / 记忆巩固 ──
+        outcome_gains: Dict[str, float] = {}
+        try:
+            outcome_gains = self.drive.apply_outcome(success)
+        except Exception as exc:  # noqa: BLE001
+            log("drive outcome failed:", repr(exc))
+        try:
+            self.self_view.attribute(output or "这一轮的行动", did_i_cause=success, confidence=0.7)
+        except Exception as exc:  # noqa: BLE001
+            log("attribution failed:", repr(exc))
+        # 自传体：把「做过什么」写成一条会留下来的关键事件（不是最近 N 条消息）
+        try:
+            Event = self.eng["AutobiographicalEvent"]
+            event = Event(
+                event_type="milestone" if success else "failure",
+                description=str(output or "完成了一轮交流")[:200],
+                domain="conversation",
+                significance=0.7 if success else 0.6,
+                emotional_impact=float(self.psi.snapshot().get("valence") or 0.0),
+                lessons=[],
+                changed_self_view=bool(output),
+            )
+            self.self_model.autobiography.append(event)
+            self.self_model._update_key_events(event)
+            self.self_view.story()  # 刷新「我的故事」摘要
+        except Exception as exc:  # noqa: BLE001
+            log("autobiography failed:", repr(exc))
+        except Exception as exc:  # noqa: BLE001
+            log("attribution failed:", repr(exc))
+        try:
+            if output:
+                self.wm.add(f"我刚做完：{output[:120]}", salience=0.6, source="self")
+            if self.turns % 20 == 0:
+                self.mem_ext.consolidate()
+        except Exception as exc:  # noqa: BLE001
+            log("post-reflect maintenance failed:", repr(exc))
+        meta_result: Dict[str, Any] = {}
+        try:
+            predicted = float(self.self_view.calibration().get("self_efficacy") or 0.6)
+            meta_result = self.meta.finish(
+                output or "这一轮的行动", "success" if success else "failure", confidence=predicted
+            )
+        except Exception as exc:  # noqa: BLE001
+            log("meta finish failed:", repr(exc))
+        try:
+            if self.turns % 10 == 0:
+                self.world.save()
+        except Exception as exc:  # noqa: BLE001
+            log("world save failed:", repr(exc))
+        reflection = ""
+        try:
+            reflection = str(self.self_model.reflection("brief"))
+        except Exception:  # noqa: BLE001
+            pass
+        self._refresh_continuity()
+        self._save(force=True)
+        # 身体图式：一轮表达也是身体动作（本体感数据来源）
+        if getattr(self, "body", None) is not None:
+            try:
+                self.body.record_action("conversation.reply", success=bool(success))
+            except Exception as exc:  # noqa: BLE001
+                log("body reply record failed:", repr(exc))
+        # P3：定期把重复出现的话题巩固成语义事实（只在真重复时才记）
+        if getattr(self, "cultivation", None) is not None:
+            try:
+                self.cultivation.consolidate()
+            except Exception as exc:  # noqa: BLE001
+                log("cultivation consolidate failed:", repr(exc))
+        # P2：这一轮的行动结果喂回内核（psi 更新 / 世界模型 / 自我模型校准）
+        if getattr(self, "kernel_shadow", None) is not None:
+            try:
+                self.kernel_shadow.on_observe({"success": bool(success), "capability": "conversation"})
+            except Exception as exc:  # noqa: BLE001
+                log("kernel observe failed:", repr(exc))
+        return {
+            "ok": True,
+            "reflection": reflection,
+            "need_gains": outcome_gains,
+            "self": self.self_view.headline(),
+            "biases": meta_result.get("biases") or [],
+            "bias_line": self.meta.bias_line(),
+            "style": self.style.style(self.psi.snapshot()),
+            "state": self.state(),
+        }
+
+    # ── 驱动 / 自我 / 记忆维护 ─────────────────────────────────────────
+    def intent(self, force: bool = False) -> Dict[str, Any]:
+        """看一眼「我现在想干什么」。force=True 时忽略全局间隔，直接竞争一次。"""
+        winner = None
+        try:
+            self.psi._update_needs(None)  # noqa: SLF001
+            self.psi._select_attention()  # noqa: SLF001
+            if force:
+                self.drive._last_surface_at = 0.0  # noqa: SLF001 - 手动催促一次
+                for drive in self.drive.last_surfaced:
+                    self.drive.last_surfaced[drive] = 0.0
+            winner = self.drive.tick()
+        except Exception as exc:  # noqa: BLE001
+            log("intent failed:", repr(exc))
+        pending = self._mirror_intention(winner.to_dict() if winner else (self.drive.pending or None))
+        return {
+            "ok": True,
+            "intention": pending,
+            "open_commitments": self.drive.open_commitments(),
+            "drive": self.drive.status(),
+            "state": self.state(),
+        }
+
+    def initiative(self, spoken: bool = False) -> Dict[str, Any]:
+        """主动开口的决策点。
+
+        只在「真有意图 + 不在冷却期」时建议开口；说不说、怎么说，交给表达层。
+        spoken=True 表示这次真的说出口了，意图消费掉。
+        """
+        now = time.time()
+        intention: Optional[Dict[str, Any]] = None
+        pending = self.drive.pending
+        if pending and now - float(pending.get("surfaced_at") or 0) < 12 * 3600:
+            intention = pending
+        else:
+            try:
+                winner = self.drive.tick()
+            except Exception as exc:  # noqa: BLE001
+                log("initiative drive tick failed:", repr(exc))
+                winner = None
+            if winner:
+                intention = winner.to_dict()
+        intention = self._mirror_intention(intention)
+        should = bool(intention) and float(intention.get("urgency") or 0) >= 0.55
+        if should and spoken:
+            self._close_kernel_intention(note="说出口了")
+            self.drive.pending = None
+            self._save(force=True)
+        return {
+            "ok": True,
+            "should_speak": should,
+            "intention": intention if should else None,
+            "spoken": bool(should and spoken),
+            "hint": "时机合适、不是打扰的话，可以用第一人称提一句；不合适就别说，硬说会变成播报。",
+            "state": self.state(),
+        }
+
+    def decide(self, action: str) -> Dict[str, Any]:
+        """行动前的价值仲裁：allow / confirm / refuse。"""
+        result = self.self_view.decide(action)
+        self._save(force=True)
+        return {"ok": True, **result, "state": self.state()}
+
+    def world_query(self, query: str) -> Dict[str, Any]:
+        return {"ok": True, "world": self.world.summary(), **self.world.query(query)}
+
+    def world_predict(self, entity: str, horizon: float = 1.0) -> Dict[str, Any]:
+        return {"ok": True, **self.world.predict(entity, horizon=horizon)}
+
+    def meta_report(self) -> Dict[str, Any]:
+        return {
+            "ok": True,
+            "report": self.meta.report(),
+            "bias_line": self.meta.bias_line(),
+            "introspection": self.meta.introspection(),
+        }
+
+    def bond_summary(self, hours_away: Optional[float] = None) -> Dict[str, Any]:
+        summary = self.bond.summary()
+        miss = self.bond.miss_message(hours_away)
+        self._save(force=True)
+        return {"ok": True, "summary": summary, "miss": miss, "state": self.state()}
+
+    def advance(self, hours: float = 1.0) -> Dict[str, Any]:
+        """把内在时间往前推（模拟离线时间，也给测试用）。不会把时间戳推到未来。"""
+        hours = max(0.0, float(hours))
+        now = time.time()
+        self.psi.core.last_update = now - hours * 3600.0
+        self.psi.core.advance(now)
+        self.psi._sync()  # noqa: SLF001
+        self._save(force=True)
+        return {"ok": True, "advanced_hours": hours, "state": self.state()}
+
+    def commit(self, drive: str = "", summary: str = "", intention: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        intention = intention or self.drive.pending or {}
+        if drive and not intention:
+            intention = {"drive": drive, "need": drive, "why": "", "action": ""}
+        if not intention:
+            return {"ok": False, "receipt": "此刻没有想做的事，不用硬承诺", "state": self.state()}
+        result = self.drive.commit(intention, summary=summary)
+        self._save(force=True)
+        commitment = result.get("commitment") or {}
+        if getattr(self, "kernel_shadow", None) is not None and commitment.get("id"):
+            try:
+                self.kernel_shadow.on_commit(
+                    str(commitment.get("id")),
+                    summary=str(commitment.get("summary") or summary or ""),
+                    drive=str(commitment.get("drive") or ""),
+                )
+            except Exception as exc:  # noqa: BLE001
+                log("kernel shadow commit failed:", repr(exc))
+        return {"ok": True, "receipt": "记下了这个承诺", **result, "state": self.state()}
+
+    def close_commitment(self, commitment_id: str, outcome: str = "done", note: str = "") -> Dict[str, Any]:
+        result = self.drive.close(commitment_id, outcome=outcome, note=note)
+        self._save(force=True)
+        if getattr(self, "kernel_shadow", None) is not None and result.get("ok") and not result.get("already_closed"):
+            try:
+                self.kernel_shadow.on_close(commitment_id, outcome=outcome, note=note)
+            except Exception as exc:  # noqa: BLE001
+                log("kernel shadow close failed:", repr(exc))
+        return {**result, "state": self.state()}
+
+    def assess(self, domain: str) -> Dict[str, Any]:
+        return {"ok": True, "assess": self.self_view.assess(domain), "state": self.state()}
+
+    def attribute(self, event: str, did_i_cause: bool = True, confidence: float = 0.7) -> Dict[str, Any]:
+        entry = self.self_view.attribute(event, did_i_cause, confidence)
+        self._save(force=True)
+        return {"ok": True, "attribution": entry, "state": self.state()}
+
+    def check_value(self, action: str) -> Dict[str, Any]:
+        return {"ok": True, **self.self_view.check_action(action)}
+
+    def consolidate(self) -> Dict[str, Any]:
+        result = self.mem_ext.consolidate()
+        self._save(force=True)
+        return {**result, "state": self.state()}
+
+    def forget(self) -> Dict[str, Any]:
+        result = self.mem_ext.forget()
+        self._save(force=True)
+        return {**result, "state": self.state()}
+
+    def boot(self, name: str = "", origin: str = "", anchor: str = "") -> Dict[str, Any]:
+        if name:
+            self.persona["name"] = name
+            self.cs.agent_name = name
+            self.self_model.agent_name = name
+        if origin:
+            self.persona["origin"] = origin
+        if anchor:
+            self.persona["anchor"] = anchor
+        self.persona["born_at"] = self.persona.get("born_at") or time.strftime("%Y-%m")
+        self._refresh_continuity()
+        self._save(force=True)
+        return {"ok": True, "persona": dict(self.persona), "state": self.state()}
+
+    # ── snapshot ───────────────────────────────────────────────────────
+    def _skills_summary(self) -> List[str]:
+        out = []
+        for domain, profile in sorted(self.self_model.skills.items(), key=lambda kv: -kv[1].attempts)[:5]:
+            try:
+                out.append(f"{domain}({profile.proficiency.value},{profile.success_rate:.0%})")
+            except Exception:  # noqa: BLE001
+                out.append(str(domain))
+        return out
+
+    def vault_op(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        action = str(params.get("action") or "stats")
+        limit = max(1, min(20, int(params.get("limit") or 5)))
+        if action == "search":
+            return {
+                "ok": True,
+                "action": "search",
+                "results": self._vault_search(str(params.get("query") or ""), limit),
+                "vault": self._vault_stats(),
+            }
+        if action in ("recent", "important"):
+            items: List[Dict[str, Any]] = []
+            if self.vault:
+                try:
+                    for entry in self.vault.get_important(limit=limit):
+                        mtype = getattr(entry.type, "value", str(entry.type))
+                        items.append(
+                            {
+                                "kind": f"vault:{mtype}",
+                                "text": str(entry.content)[:400],
+                                "score": round(clamp(float(entry.importance or 0.5)), 3),
+                                "at": time.strftime("%m-%d %H:%M", time.localtime(entry.created_at or time.time())),
+                            }
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    log("vault recent failed:", repr(exc))
+            return {"ok": True, "action": action, "results": items, "vault": self._vault_stats()}
+        return {"ok": True, "action": "stats", "vault": self._vault_stats()}
+
+    def state(self) -> Dict[str, Any]:
+        self.psi._sync()  # noqa: SLF001
+        needs = self._needs()
+        dominant = self._dominant()
+        emotion = self._emotion()
+        frames = []
+        try:
+            for frame in list(getattr(self.cs, "frames", []))[-6:]:
+                summary = getattr(frame, "to_summary", None)
+                if callable(summary):
+                    frames.append(str(summary())[:200])
+                else:
+                    frames.append(str(getattr(frame, "content", ""))[:200])
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            recent = [t.content[:160] for t in list(self.episodic.episodes)[-3:]]
+        except Exception:  # noqa: BLE001
+            recent = []
+        narrative = ""
+        try:
+            narrative = str(self.cs.narrative_thread)[:400]
+        except Exception:  # noqa: BLE001
+            pass
+        sm_stats: Dict[str, Any] = {}
+        try:
+            sm_stats = {
+                "actions": self.self_model.total_actions,
+                "success_rate": round(
+                    self.self_model.total_successes / max(1, self.self_model.total_actions), 3
+                ),
+                "self_efficacy": round(self.self_model.current_self_efficacy, 3),
+                "stability": round(self.self_model.self_concept_stability, 3),
+                "skills": self._skills_summary(),
+            }
+        except Exception:  # noqa: BLE001
+            pass
+        return {
+            "ok": True,
+            "name": self.persona.get("name"),
+            "archetype": self.persona.get("archetype"),
+            "origin": self.persona.get("origin"),
+            "born_at": self.persona.get("born_at"),
+            "anchor": self.persona.get("anchor"),
+            "self_model": self.persona.get("self_model"),
+            "turns": self.turns,
+            "continuity": self.continuity,
+            "cycle": int(self.psi._state.cycle),  # noqa: SLF001
+            "needs": {k: round(v, 3) for k, v in needs.items()},
+            "dominant": dominant,
+            "emotion": emotion,
+            "mood": MOOD_WORDS.get(emotion, emotion),
+            "attention": self._attention(),
+            "arousal": round(self._arousal(), 3),
+            "self_presence": round(self._self_presence(), 3),
+            "prediction_error": round(float(self.psi._state.prediction_error), 3),  # noqa: SLF001
+            "narrative": narrative,
+            "frames": frames,
+            "recent_memories": recent,
+            "memory": {
+                "episodic": len(self.episodic.episodes),
+                "semantic": len(self.semantic.concepts),
+                "procedural": len(self.procedural.skills),
+                "vault": self._vault_stats(),
+            },
+            "self": sm_stats,
+            "core": self.psi.snapshot(),
+            "drive": self.drive.status(),
+            "self_view": {
+                "headline": self.self_view.headline(),
+                "values": self.self_view.values_summary(),
+                "boundaries": self.self_view.boundaries(),
+                "calibration": self.self_view.calibration(),
+                "story": self.self_view.story_digest,
+                "strengths": self.self_view.strengths(),
+                "weaknesses": self.self_view.weaknesses(),
+            },
+            "working_memory": self.wm.to_list(),
+            "identity": {
+                "available": bool(self.identity.get("available")),
+                "anchor": format_anchor(self.identity),
+                "self": self.identity.get("self") or {},
+                "origin": self.identity.get("origin") or {},
+                "other_agents": self.identity.get("other_agents") or [],
+                "fingerprint": self.identity.get("anchor_fingerprint"),
+            },
+            "user": self.user_profile(),
+            "meta": {
+                "bias_line": self.meta.bias_line(),
+                "recent_biases": self.meta.recent_biases[-5:],
+                "report": self.meta.last_report,
+            },
+            "world": self.world.summary(),
+            "bond": {
+                "available": self.bond.available(),
+                "summary": self.bond.summary(),
+                "miss": self.bond.last_miss,
+            },
+            "style": self.style.style(self.psi.snapshot()),
+            "maintenance": self.mem_ext.stats(),
+            "cultivation": self.cultivation.summary() if getattr(self, "cultivation", None) is not None else {},
+            "body": self.body.summary() if getattr(self, "body", None) is not None else {},
+            "kernel": self._kernel_view(),
+            "as_of": now_iso(),
+        }
+
+
+# ────────────────────────────────────────────────────────────────────────────
+# JSONL protocol
+# ────────────────────────────────────────────────────────────────────────────
+
+def build_lifeform(args: argparse.Namespace) -> LaapLifeform:
+    overrides = {}
+    for key in ("name", "archetype", "origin", "anchor", "self_model"):
+        value = getattr(args, key, "")
+        if value:
+            overrides[key] = value
+    client_root = Path(args.client_root).resolve() if getattr(args, "client_root", "") else None
+    return LaapLifeform(
+        Path(args.root).resolve(),
+        Path(args.state_dir).resolve(),
+        overrides,
+        client_root=client_root,
+        vault_path=str(getattr(args, "vault_path", "") or ""),
+        vault_passphrase=str(getattr(args, "vault_passphrase", "") or ""),
+        identity_agent=str(getattr(args, "identity_agent", "") or ""),
+    )
+
+
+def dispatch(life: LaapLifeform, op: str, params: Dict[str, Any]) -> Any:
+    if op in ("ping", "health"):
+        return {"ok": True, "pong": True, "pid": os.getpid(), "as_of": now_iso()}
+    if op == "state":
+        return life.state()
+    if op == "perceive":
+        return life.perceive(
+            params.get("text", ""),
+            role=str(params.get("role") or "user"),
+            intensity=float(params.get("intensity") or 0.6),
+        )
+    if op == "recall":
+        return life.recall(str(params.get("query") or ""), int(params.get("limit") or 5))
+    if op == "remember":
+        return life.remember(
+            str(params.get("text") or ""),
+            kind=str(params.get("kind") or "episode"),
+            subject=str(params.get("subject") or ""),
+            predicate=str(params.get("predicate") or ""),
+            obj=str(params.get("object") or ""),
+            steps=params.get("steps") if isinstance(params.get("steps"), list) else None,
+        )
+    if op == "reflect":
+        return life.reflect(
+            str(params.get("output") or ""),
+            success=bool(params.get("success", True)),
+            connection=bool(params.get("connection", False)),
+        )
+    if op == "boot":
+        return life.boot(
+            name=str(params.get("name") or ""),
+            origin=str(params.get("origin") or ""),
+            anchor=str(params.get("anchor") or ""),
+        )
+    if op == "tick":
+        life.tick()
+        return life.state()
+    if op == "drift":
+        intention = life.drift()
+        return {"ok": True, "intention": intention, "state": life.state()}
+    if op == "intent":
+        return life.intent(force=bool(params.get("force")))
+    if op == "decide":
+        return life.decide(str(params.get("action") or ""))
+    if op == "world":
+        if str(params.get("mode") or "query") == "predict":
+            return life.world_predict(str(params.get("entity") or ""), float(params.get("horizon") or 1.0))
+        return life.world_query(str(params.get("query") or ""))
+    if op == "meta":
+        return life.meta_report()
+    if op == "bond":
+        hours = params.get("hours_away")
+        return life.bond_summary(float(hours) if hours is not None else None)
+    if op == "initiative":
+        return life.initiative(spoken=bool(params.get("spoken")))
+    if op == "advance":
+        return life.advance(float(params.get("hours") or 1.0))
+    if op == "commit":
+        return life.commit(
+            drive=str(params.get("drive") or ""),
+            summary=str(params.get("summary") or ""),
+            intention=params.get("intention") if isinstance(params.get("intention"), dict) else None,
+        )
+    if op == "close":
+        return life.close_commitment(
+            str(params.get("id") or ""),
+            outcome=str(params.get("outcome") or "done"),
+            note=str(params.get("note") or ""),
+        )
+    if op == "assess":
+        return life.assess(str(params.get("domain") or ""))
+    if op == "attribute":
+        return life.attribute(
+            str(params.get("event") or ""),
+            did_i_cause=bool(params.get("did_i_cause", True)),
+            confidence=float(params.get("confidence") or 0.7),
+        )
+    if op == "check_value":
+        return life.check_value(str(params.get("action") or ""))
+    if op == "consolidate":
+        return life.consolidate()
+    if op == "forget":
+        return life.forget()
+    if op == "vault":
+        return life.vault_op(params)
+    if op == "shutdown":
+        return {"ok": True, "bye": True}
+    raise ValueError(f"unknown op: {op}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="LAAP sidecar (JSONL over stdio)")
+    parser.add_argument("--root", default=os.environ.get("LAAP_ROOT", "/root/workspace/laap-AGI"))
+    parser.add_argument(
+        "--state-dir", default=os.environ.get("LAAP_STATE_DIR", str(Path.home() / ".laap"))
+    )
+    parser.add_argument("--name", default=os.environ.get("LAAP_NAME", ""))
+    parser.add_argument("--archetype", default=os.environ.get("LAAP_ARCHETYPE", ""))
+    parser.add_argument("--origin", default=os.environ.get("LAAP_ORIGIN", ""))
+    parser.add_argument("--anchor", default=os.environ.get("LAAP_ANCHOR", ""))
+    parser.add_argument("--self-model", default="")
+    parser.add_argument(
+        "--identity-agent",
+        default=os.environ.get("LAAP_IDENTITY_AGENT", ""),
+        help="LAIP agent id to claim as this lifeform's identity (empty = origin anchor only)",
+    )
+    parser.add_argument(
+        "--client-root",
+        default=os.environ.get("LAAP_CLIENT_ROOT", "/root/workspace/laap-client-core"),
+        help="LAAP client core checkout (enables the encrypted memory vault)",
+    )
+    parser.add_argument("--vault-path", default=os.environ.get("LAAP_VAULT_PATH", ""))
+    parser.add_argument(
+        "--vault-passphrase",
+        default=os.environ.get("LAAP_VAULT_PASSPHRASE", "laap-local"),
+        help="passphrase for the encrypted memory vault",
+    )
+    args = parser.parse_args()
+
+    try:
+        life = build_lifeform(args)
+    except Exception as exc:  # noqa: BLE001
+        traceback.print_exc()
+        print(json.dumps({"ok": False, "error": f"startup failed: {exc}"}, ensure_ascii=False))
+        sys.stdout.flush()
+        return 1
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            request = json.loads(line)
+        except Exception:  # noqa: BLE001
+            continue
+        request_id = request.get("id")
+        op = str(request.get("op") or "")
+        params = request.get("params") if isinstance(request.get("params"), dict) else {}
+        try:
+            result = dispatch(life, op, params)
+            response = {"id": request_id, "ok": True, "data": result}
+            if op == "shutdown":
+                sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
+                sys.stdout.flush()
+                life._save(force=True)  # noqa: SLF001
+                if getattr(life, "kernel_shadow", None) is not None:
+                    life.kernel_shadow.close()
+                return 0
+        except Exception as exc:  # noqa: BLE001
+            log("op failed:", op, repr(exc))
+            response = {"id": request_id, "ok": False, "error": str(exc)}
+        try:
+            sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+        except Exception:  # noqa: BLE001
+            return 0
+    life._save(force=True)  # noqa: SLF001
+    if getattr(life, "kernel_shadow", None) is not None:
+        life.kernel_shadow.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

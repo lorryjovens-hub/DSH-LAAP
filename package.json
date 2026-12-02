@@ -1,0 +1,25 @@
+{
+  "name": "@local/laap-lifeform",
+  "version": "0.4.0",
+  "private": true,
+  "type": "module",
+  "description": "Persistent LAAP inner life for DSH: setpoint PSI needs, drive→intention→commitment loop, autobiographical self-model, working memory, consolidation and forgetting, bridged from the laap-AGI Python engines.",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "sidecar/*",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

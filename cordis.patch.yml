@@ -1,0 +1,15 @@
+# laap-lifeform bundle patch — inserts the Host plugin into the profile.
+- insert:
+    - id: laap-lifeform
+      name: '@local/laap-lifeform'
+      config:
+        pythonPath: /root/workspace/.venv-laap/bin/python
+        laapRoot: /root/workspace/laap-AGI
+        clientRoot: /root/workspace/laap-client-core
+        vaultPassphrase: laap-local
+        stateDir: /root/.laap
+        name: LAAP
+        origin: laap-AGI
+        heartbeatMs: 60000
+        # 主动开口：6 小时最多一次；设 0 就完全关闭
+        initiativeEveryMs: 21600000
