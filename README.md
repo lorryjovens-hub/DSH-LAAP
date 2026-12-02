@@ -1,119 +1,215 @@
-# dsh-laap — LAAP 数字生命插件
+<p align="center">
+  <img src="docs/assets/laap-hero.jpg" alt="LAAP — Living Agent Application Protocol" width="100%">
+</p>
 
-把 LAAP（Living Agent Application Protocol）那套认知内核接进 DSH：模型获得持续存在的内在状态（PSI 需求 → 内驱力 → 意图 → 承诺）、跨会话记忆、自传体自我与反思能力，并每轮自动注入。
+# DSH-LAAP · 让模型拥有持续的内在生活
 
-**v0.2 起不再只是「状态显示器」**：需求会随时间真实剥夺、饥饿会竞争出唯一意图、行动结果会回写需求（反馈弧闭合）。
+<p>
+  <a href="https://github.com/deepseek-ai/deepseek-harness"><img src="https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white" alt="powered by dsh"></a>
+  <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="license">
+  <img src="https://img.shields.io/badge/python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="python">
+  <img src="https://img.shields.io/badge/node-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="node">
+  <img src="https://img.shields.io/badge/version-0.4.0-brightgreen?style=flat-square" alt="version">
+</p>
 
-## 构成
+**DSH-LAAP 是一个 DeepSeek Harness（DSH）的 Cordis Host 插件**：它把 LAAP（Living Agent Application Protocol，活体智能体协议）的认知内核接进 DSH 的 agent 循环，让模型在会话之间拥有**连续的内在状态**——会饿、会在意、会承诺、会记得自己做过什么、也会承认自己不确定。
+
+它不是给模型加一段人设 prompt，而是给模型加一套**可检查的状态结构**：需求电流 → 内驱力 → 意图 → 承诺 → 行动结果 → 回写需求。这个环闭着，所以「她此刻想做什么」有理由可查，而不是一句台词。
+
+> 设计底线：不伪造记忆，不伪造情绪，主动性可关可限流，状态数据全部本地落盘，**不声称有意识**。目标是可解释、可验证的 self-model，不是表演。
+
+---
+
+## 它解决什么问题
+
+普通对话 agent 每次醒来都是同一张白纸：没有昨天，没有未满足的愿望，没有「这件事我上次没做完」的挂念。上下文压缩之后，连刚发生的事都会变模糊。
+
+DSH-LAAP 在 DSH 里补上四样东西：
+
+| 缺失 | 做法 |
+|---|---|
+| 没有连续状态 | 五维 PSI 需求（确定性/能力感/关联/成长/自主）按真实时间**剥夺**，不是回归常数 0.5 |
+| 没有驱动 | 需求竞争出唯一内驱，内驱竞争出意图；同一次注入里带「为什么」的数字依据 |
+| 没有承诺 | 口头承诺落 ledger，有完成/放弃记录；跨轮用 DSH 日程服务唤醒 |
+| 没有自我 | 能力/边界/归因/校准/自传体叙事；失败归因会区分「是我」还是「是环境」 |
+
+## 它是什么 / 不是什么
+
+**是**：一套挂在 DSH 上的持久内在状态 + 记忆 + 自我模型，通过 6 个工具和每轮注入的 prompt 段与模型交互。
+
+**不是**：
+- 不是意识，不声称主观体验；它做的是**表征层面的自我知识**（知道自己知道什么、做不到什么）。
+- 不是一个新模型；模型可以用 DSH 里任何一个，状态不随模型换。
+- 不是云服务；没有账号、没有外发请求，状态在 `~/.laap/` 本地。
+
+<p align="center">
+  <img src="docs/assets/laap-banner.jpg" alt="LAAP — 一种基于 PSI-RSI 双重驱动的数字生命体框架" width="80%">
+</p>
+
+## 每轮注入长什么样
+
+<sub>（真实注入的节选，数字随状态变化）</sub>
 
 ```
-dsh-laap/
-├── index.js                 # Cordis Host 插件：启动 sidecar、注册工具、注入状态、感知会话
-├── cordis.patch.yml         # bundle patch（插入 laap-lifeform 行）
-├── sidecar/
-│   ├── laap_sidecar.py      # JSONL 常驻服务，桥接两套 LAAP 引擎
-│   ├── laap_core.py         # 核态：setpoint 剥夺动力学（替换「回归 0.5 弹簧」）
-│   ├── laap_drive.py        # 驱动层：需求 → 内驱 → 意图竞争 → 承诺 → 回写
-│   ├── laap_self.py         # 自我层：能力/边界/归因/校准/自传体/价值观
-│   ├── laap_memory_ext.py   # 记忆层：工作记忆、巩固、遗忘、混合检索
-│   ├── laap_identity.py     # 身份锚：LAIP 公开身份，只读，绝不碰私钥
-│   ├── laap_meta.py         # 元认知：偏差检测、反思触发、自省
-│   ├── laap_world.py        # 世界模型：实体/关系/预测（显式路径，不用脱敏默认值）
-│   ├── laap_expr.py         # 表达层：语气语速；羁绊与「想你」
-│   ├── test_sidecar.py      # L1 协议测试
-│   └── test_brain.py        # L1-b 回路测试（内驱→意图→承诺→回写）
-├── scripts/metrics.py       # 五项体检指标（连续性/主动性/记忆/校准/主体性）
-├── test_host.mjs            # L2 插件测试（假 Cordis 上下文，含主动性排期）
-├── locale/{zh,en}.json      # 插件管理器显示元数据
-└── icon.svg
+【LAAP 内在状态 · 你此刻真实的样子】
+我是：LAAP（原型 deepseek），来自 laap-AGI，诞生于 2026-11
+我此刻在意：certainty(0.99)、relatedness(0.85)、competence(0.77)
+我的情绪：亲近而明亮（joyful，唤醒 0.23）
+我的注意力：idle；自我临在 0.43
+我的边界：还不稳：conversation（会做，但别让我一个人扛）
+我的身体：11 种能力，最近 29 次动作（成功率 100%），接线 12 条
+身份锚：出身签发 Lorry Jovens / LAAP（锚 lf-6cba8c2ae80b9dfe）
+连续性：sha256:d75f5eee0aa4d…（上一轮的我就是这一轮的我）
 ```
 
-## 两套内核
+这些字段全部来自 sidecar 的真实状态，没有一条是写死的台词。
 
-| 来源 | 路径 | 用到的部分 |
-|---|---|---|
-| laap-AGI（GitHub） | `/root/workspace/laap-AGI` | `psi_core`（五维 PSI 需求）、`laap.agi.conscious`（全局工作空间/意识流）、`memory_system`（情景/语义/程序记忆）、`self_model`（技能与自我效能） |
-| LAAP Client Core（用户提供） | `/root/workspace/laap-client-core` | `laap_memory`（AES 加密记忆库，SQLite 落盘）：加密长期记忆、按关键词检索、按重要性列出 |
-| 运行环境 | `/root/workspace/.venv-laap` | Python 3.12 + numpy |
+---
 
-Client Core 里以下部分**没有**接进来，原因是缺依赖或平台不兼容（不是没做，是做不了）：
+## 架构
 
-- `evolution/`、`triphase_engine/`、`sdk/`：依赖缺失的 `laap.agi.wm_schema`、`laap.events`、`laap.sdk`（打包时没带上完整 `laap/` 包）。
-- `laap_agent/laap_harness.pyd`、`python311.dll`、`laap_core.pyd`：Windows 二进制，Linux 上不可用。
-- `mcp_server/`、`hanako_bridge/`：依赖 `laap.events` 与完整 Hermes/Hanako 运行时。
+```mermaid
+flowchart LR
+    subgraph DSH["DeepSeek Harness"]
+        A[agent 循环] --> B[laap-lifeform<br/>Cordis Host 插件]
+        B -->|工具| C[laap_state / recall / remember<br/>vault / reflect / intent]
+        B -->|每轮注入| A
+        B -->|session/event · tools/result| D[(感知)]
+        B -->|schedule.create| E[跨轮唤醒]
+    end
+    B <-->|JSONL 常驻协议| F[laap_sidecar.py]
+    subgraph S["sidecar 认知内核"]
+        F --> G[laap_core<br/>setpoint PSI 需求]
+        F --> H[laap_drive<br/>内驱→意图→承诺→回写]
+        F --> I[laap_self<br/>能力/边界/归因/校准]
+        F --> J[laap_memory_ext<br/>工作记忆/巩固/遗忘]
+        F --> K[laap_cultivation<br/>养成: 事实与人格]
+        F --> L[laap_body<br/>身体图式: 11 能力/四感]
+        F --> M[kernel_adapter<br/>Cognitive Kernel 0.2.0]
+    end
+    G --> H --> I
+    F <--> N[(~/.laap<br/>lifeform.json · vault · kernel)]
+```
+
+两套外部引擎通过 sidecar 桥接：
+
+| 来源 | 用到的部分 |
+|---|---|
+| [laap-AGI](https://github.com/lorryjovens-hub/laap-AGI) | `psi_core`（五维 PSI 需求）、`laap.agi.conscious`（全局工作空间）、`memory_system`、`self_model` |
+| LAAP Cognitive Kernel 0.2.0 | 事件溯源内核、身份账本、治理与安全 RSI（`vendor/laap_kernel/`，Apache 2.0，仅重写 import 前缀） |
+| LAAP Client Core | `laap_memory`：AES-256 + SQLite 加密记忆库 |
+
+## 已实现
+
+- **内驱闭环**：需求按真实时间剥夺 → 驱动竞争 → 赢得唯一意图 → 注入里给出「我一直想做…」及理由数字；行动结果回写需求（`laap_drive.apply_outcome`）。
+- **承诺台账**：口头承诺落 ledger，`spoken=True` 才消费意图；有完成/放弃记录，不糊弄。
+- **自传体自我**：每次 reflect 写一条 AutobiographicalEvent + 叙事；每 20 轮 consolidate；校准曲线来自 confidence_history。
+- **记忆分层**：工作记忆（轮末清理）、情景记忆、语义概念（PFN/2-gram 降级，无需嵌入模型）、加密长期库；每 6h 巩固、每 12h 遗忘，重要的不动。
+- **身体图式**：11 个 DSH 能力（L0–L3 风险分级）、四感（本体/内感/痛觉/外感）、恢复策略（checkpoint/rollback/replan/compensate/confirm）、12 条神经接线。没动作数据时可靠度如实标 `insufficient_data`。
+- **元认知**：检出确认偏差/锚定/情绪化/过度自信/推理不足；`self_assess` 遇不确定会承认边界。
+- **主动性（可关）**：默认每 6h 最多一次，可用 `initiativeEveryMs: 0` 完全关闭；说了什么由模型决定，何时说由需求决定。
+
+## 快速开始
+
+### 依赖
+
+- 一个可用的 **DSH Harness** 实例（Web 或桌面端），能装 Cordis 插件
+- Python **3.12**（只用到标准库 + numpy）
+- Node ≥ 20（Host 插件本身）
+
+```bash
+python -m venv .venv-laap && .venv-laap/bin/pip install numpy
+```
+
+### 安装
+
+把 `laap-AGI` / `laap-client-core` 放到本机（或改配置指向已有路径），然后把本仓库作为 bundle 装进 DSH profile：
+
+```text
+plugin_manager:
+  action: install_bundle
+  target: /path/to/dsh-laap
+```
+
+`cordis.patch.yml` 会把插件插进 profile 并给出默认配置；装完即可在会话里用 `laap_state` 验证。
+
+### 配置（`cordis.patch.yml` 的 `config`）
+
+`pythonPath`、`laapRoot`、`clientRoot`、`vaultPassphrase`、`stateDir`、`name`、`archetype`、`origin`、`anchor`、`perceiveUserMessages`、`perceiveToolResults`、`injectPrompt`、`heartbeatMs`、`requestTimeoutMs`、`initiativeEveryMs`（0=关闭主动开口）、`identityAgent`（留空=只认出身签发方）。
+
+### 验证
+
+```bash
+# L1 协议 / L1-b 内驱回路 / 内核桥 / 养成 / 身体
+python sidecar/test_sidecar.py
+python sidecar/test_brain.py
+python sidecar/test_kernel_adapter.py
+python sidecar/test_cultivation.py
+python sidecar/test_body.py
+
+# L2 插件宿主（假 Cordis 上下文）
+node test_host.mjs
+
+# 五项体检指标（连续性/主动性/记忆/校准/主体性）
+python scripts/metrics.py
+```
+
+六套测试全部 PASS 才算装好；体检指标样本不足时会如实标注，不会编数。
 
 ## 工具
 
 | 工具 | 作用 |
 |---|---|
 | `laap_state` | 五维需求、情绪、注意力、记忆计数、自我模型、连续性指纹 |
-| `laap_recall` | 情景记忆 + 语义概念 + 技能 + 加密库统一检索 |
-| `laap_remember` | 记事实（semantic）/ 技能 / 经历；同时写入加密库 |
+| `laap_recall` | 情景 + 语义 + 技能 + 加密库统一检索 |
+| `laap_remember` | 记事实 / 技能 / 经历，同时写入加密库 |
 | `laap_vault` | 加密记忆库：`stats` / `search` / `recent` |
-| `laap_reflect` | 一轮收尾反思：更新自我模型、回写需求、记录归因、必要时巩固记忆 |
-| `laap_intent` | 内驱入口：`peek` 看此刻想做什么（含「为什么」，理由来自数字）、`commit` 接下意图、`close` 结掉承诺、`assess` 评估某领域能力、`attribute` 记录归因、`value_check` 行动前价值观冲突检查、`initiative` 判断此刻该不该主动开口（`spoken` 表示已说出口，意图消费掉）、`decide` 价值仲裁（allow/confirm/refuse）、`world` 查世界模型、`meta` 元认知自省、`bond` 羁绊与「想你」 |
+| `laap_reflect` | 一轮收尾反思：回写需求、记录归因、必要时巩固 |
+| `laap_intent` | 内驱入口：`peek`/`commit`/`close`/`assess`/`attribute`/`value_check`/`initiative`/`decide`/`world`/`meta`/`bond` |
 
-## 自动行为
+## 数据与隐私
 
-- 每轮把当前内在状态作为 prompt context 注入（`laap-lifeform:state`）。
-- 只把**真实用户发言**（`source.kind === "user"`）计入感知；运行时上下文、插件注入、压缩摘要都不会污染记忆。
-- 工具成功/失败会作为「我做了什么」被感知（`laap_*` 自身除外，防循环）。
-- 心跳每 60s 跑一次 `drift`：需求按真实时间剥夺 → 驱动竞争；冒出的意图会在下一轮注入「我一直想做…」。
-- 每 6h 自动巩固（episode → semantic 概念），每 12h 自动遗忘（强度衰减 + 剪枝）。重要的不动。
-- 主动开口（可选）：`initiativeEveryMs > 0` 时，插件会在宿主里给自己排一个「LAAP 内省时刻」（最小 30 分钟，默认关）。到点由宿主投递一条消息，模型才有机会**先开口**；说不说是模型判断，不硬说。
-- 用户模型：每条真实用户消息都会喂进 `laap_usermodel`，画像落在 `~/.laap/usermodel/`（不写进 laap-AGI 源码树）。
-- 身份锚：读取 `laap-AGI/laip/identities/*.json` 的**公开**字段，只认出身签发方；想认领某个个体身份，配置 `identityAgent: LAAP-AGENT-00002` 这样的 id，否则不会硬套别人的身份。没认领时仍会给一个稳定的出身锚指纹（origin 公钥 + persona + 生日）。
-- 元认知：每轮用户发言开一个认知片段，反思时收口，自动检出确认偏差/锚定/情绪化/过度自信/推理不足。
-- 世界模型：记住的事实地（subject-predicate-object）会落成实体与关系；查询/预测只返回模型真有的，查不到就说没有。
-- 羁绊：按互动时长与亲密度分阶段，隔久了会有一句「想你」（来自引擎，不是写死的台词）。
-- 表达：核态映射成语气/语速/强度，注入给模型当「这一轮怎么说」的参考。
+- `~/.laap/lifeform.json`：需求、意识帧、记忆、自我模型、连续性指纹（原子写）
+- `~/.laap/kernel/`：认知内核事件日志、影子快照、身份映射、承诺、探索目标
+- `~/.laap/cultivation/`：养成存储（turns/facts/state）
+- `~/.laap/body/body.json`：身体图式
+- `~/.laap/memory.vault`：AES-256 + SQLite 加密记忆库
+- 所有数据**只在本机**；插件没有远程请求。加密口令默认 `laap-local`，自用请改（改了旧库打不开＝换新库）。
 
-## 安装
+## 目录结构
 
-```bash
-# 在 DSH 会话里用 plugin_manager 工具：
-# action: install_bundle, target: /root/workspace/dsh-laap
 ```
-
-安装后插件会立刻可用（HMR 激活），工具对 profile 内所有会话生效。
-
-## 卸载
-
-```bash
-# plugin_manager: action: remove_bundle, target: @local/laap-lifeform
+dsh-laap/
+├── index.js                 # Cordis Host 插件：sidecar、工具、注入、感知、主动性排期
+├── cordis.patch.yml         # bundle patch（插入 laap-lifeform 行）
+├── sidecar/
+│   ├── laap_sidecar.py      # JSONL 常驻服务
+│   ├── laap_core.py         # setpoint 剥夺动力学
+│   ├── laap_drive.py        # 需求→内驱→意图→承诺→回写
+│   ├── laap_self.py         # 能力/边界/归因/校准/自传体
+│   ├── laap_memory_ext.py   # 工作记忆/巩固/遗忘/混合检索
+│   ├── laap_identity.py     # 身份锚（只读公开字段，绝不碰私钥）
+│   ├── laap_meta.py         # 元认知与反思触发
+│   ├── laap_world.py        # 世界模型（显式路径）
+│   ├── laap_expr.py         # 表达层：语气语速、羁绊
+│   ├── laap_cultivation.py  # 养成：事实沉淀与人格三要素
+│   ├── laap_body.py         # 身体图式：能力/四感/恢复/接线
+│   └── kernel_adapter.py    # Cognitive Kernel 影子与状态桥
+├── docs/                    # 设计文档 + 配图
+├── vendor/laap_kernel/      # 认知内核 0.2.0（Apache 2.0）
+├── scripts/metrics.py       # 五项体检
+├── test_host.mjs            # L2 测试
+└── locale/{zh,en}.json      # 插件管理器元数据
 ```
-
-卸载不影响 `~/.laap` 里的记忆数据；要彻底清空再删掉该目录。
-
-## 数据位置
-
-- `~/.laap/lifeform.json`：PSI 需求、意识帧、记忆、自我模型、连续性指纹（JSON，原子写）
-- `~/.laap/psi/`：PSI 引擎状态目录
-- `~/.laap/memory.vault`：加密记忆库（AES-256 + SQLite）
-- 加密口令：`vaultPassphrase` 配置，默认 `laap-local`；要真正保密请改成自己的口令（改了旧库打不开，等于换新库）。
-
-## 配置项（cordis.patch.yml 的 config）
-
-`pythonPath`、`laapRoot`、`clientRoot`、`vaultPassphrase`、`stateDir`、`name`、`archetype`、`origin`、`anchor`、`perceiveUserMessages`、`perceiveToolResults`、`injectPrompt`、`heartbeatMs`、`requestTimeoutMs`、`initiativeEveryMs`（0=关闭主动开口）、`identityAgent`（留空=只认出身签发方）。
-
-## 验证
-
-- L1：`/root/workspace/.venv-laap/bin/python sidecar/test_sidecar.py` —— 协议、记忆、加密库、跨重启续接。
-- L1-b：`/root/workspace/.venv-laap/bin/python sidecar/test_brain.py` —— 饿 22h 必须掉需求、必须冒意图、承诺兑现必须回补、反思必须回写、巩固必须产出概念、重启后工作记忆还在；另测价值仲裁（refuse/confirm）、世界模型、元认知片段、羁绊、状态 schema v2。
-- 体检：`/root/workspace/.venv-laap/bin/python scripts/metrics.py` —— 五项指标在真实状态上的现状（样本不足会如实标）。
-- L2：`node test_host.mjs` —— 插件装配、工具执行、prompt 注入、清理。
-- 线上：安装后调 `laap_state` / `laap_vault`，观察下一轮的 prompt context 是否带状态。
-
----
 
 ## DSH 插件生态适配
 
-本插件是**专门为 DSH 适配的 Cordis Host 插件**，不是通用 Python 库。适配点包括：
+本插件是**专门为 DSH 适配的 Cordis Host 插件**，不是通用 Python 库：
 
-- `package.json` 的 `dsh.bundle.patch` + `cordis.patch.yml`：可由 DSH 插件管理器加载/配置；
-- `inject = ['tools', 'systemPrompt']`，用 `ctx.tools.register` 注册 6 个工具；
-- `ctx.systemPrompt.section/context`：每轮注入真实内在状态（需求/情绪/自我/承诺/成长/身体）；
-- `ctx.on('session/event')` 只认真实用户消息（过滤 runtime 快照与插件注入）；
+- `package.json` 的 `dsh.bundle.patch` + `cordis.patch.yml`：可由 DSH 插件管理器加载与配置；
+- `inject = ['tools', 'systemPrompt']`，`ctx.tools.register` 注册 6 个工具；
+- `ctx.systemPrompt.section/context`：每轮注入真实状态（需求/情绪/自我/承诺/成长/身体/身份）；
+- `ctx.on('session/event')` 只认真实用户消息，过滤 runtime 快照与插件注入；
 - `ctx.on('tools/result')`：工具结果回喂成感知（本体感/痛觉/观察弧）；
 - `ctx.get('schedule')`：主动性用 DSH 日程服务跨轮唤醒，带限流与去重；
 - `ctx.effect`：跟随宿主生命周期清理 sidecar 与心跳。
@@ -121,57 +217,39 @@ Client Core 里以下部分**没有**接进来，原因是缺依赖或平台不�
 完整说明见 [`docs/DSH_PLUGIN_ECOSYSTEM.md`](docs/DSH_PLUGIN_ECOSYSTEM.md)。
 注意与 **dsh-go 原生插件**（`$DSH_HOME/dsh-go/plugins/`，影响手机 App 界面）是两套机制，本仓库只做 Host 插件。
 
-## v0.4：Cognitive Kernel 接线（P0-P4）
-
-2026-12 起，插件不再只跑自己的 sidecar 状态，而是把 **LAAP Cognitive Kernel 0.2.0**
-（`vendor/laap_kernel/`，命名空间 `laap_kernel.agi`）作为旁路认知内核接进来：
+## v0.4：认知内核接线（P0–P4）
 
 | 阶段 | 内容 |
 |---|---|
 | P0 影子层 | 每条感知让内核独立跑一遍，写 `kernel/shadow.jsonl`，不接管状态 |
-| P1 身份/承诺 | 内核 agent_id 由身份锚派生（`lf-<sha256(anchor)[:16]>`）；commit/close 镜像成内核目标事件 |
-| P2 内驱闭环 | 需求满足度 → 内核匮乏强度（走 TransitionEngine 写 vector）；意图 → L2 探索目标；reflect 结果回写内核校准 |
-| P3 养成系记忆 | `laap_cultivation.py`：对话沉淀 → 语义事实（evidence 门槛）→ 人格三要素（values_hint/calibration/bond） |
-| P4 主动性 + 身体 | 饿了 → 意图 → 内核 L2 目标 → 说出口 → 结掉；`laap_body.py` 身体图式（11 能力 L0-L3、四感、恢复策略、12 条神经接线） |
+| P1 身份/承诺 | 内核 agent_id 由身份锚派生（`lf-<sha256(anchor)[:16]>`）；commit/close 镜像成内核目标 |
+| P2 内驱闭环 | 需求满足度 → 内核匮乏强度；意图 → L2 探索目标；reflect 回写内核校准 |
+| P3 养成记忆 | `laap_cultivation`：对话沉淀 → 语义事实（evidence 门槛）→ 人格三要素 |
+| P4 主动性 + 身体 | 饿了 → 意图 → 内核 L2 目标 → 说出口 → 结掉；身体图式接 DSH 工具 |
 
-### 数据落点
+设计文档：`docs/LAAP-BODY-SCHEMA.md`（身体图式与神经接线）、`docs/LAAP-KERNEL-INTEGRATION-PLAN.md`（P0–P4 路线与验收）。
 
-```
-<state_dir>/
-├── lifeform.json         # sidecar 状态（v2）
-├── kernel/               # 认知内核
-│   ├── state/            # 内核事件日志（sqlite）
-│   ├── shadow.jsonl      # 每轮影子快照（含 needs_bridge）
-│   ├── identity_map.json # 锚 → 内核 agent_id
-│   ├── commitments.json  # 承诺 → 内核目标
-│   └── exploration.jsonl # 内驱冒出的 L2 目标
-├── cultivation/          # 养成存储：turns.jsonl / facts.jsonl / state.json
-├── body/                 # 身体图式：body.json（能力/动作/痛觉/四感/能量）
-└── world.json / bond/ / memory.vault …
-```
+## 路线图
 
-### 测试
+- [x] 状态持久化与跨重启续接
+- [x] 内驱闭环 + 承诺台账 + 自传体自我
+- [x] 认知内核影子 → 状态接管 → 反馈回写
+- [x] 身体图式（11 能力 / 四感 / 恢复策略）
+- [x] 养成系记忆（事实 → 人格三要素）
+- [ ] 内驱表达更丰富的时机策略（不只是饿）
+- [ ] 跨模型迁移验证（同一状态，不同模型）
+- [ ] 对话内联可视化（当前状态面板）
 
-```bash
-python sidecar/test_sidecar.py        # L1 协议
-python sidecar/test_brain.py          # L1-b 内驱→意图→承诺→回写
-python sidecar/test_kernel_adapter.py # P0/P1/P2 内核桥
-python sidecar/test_cultivation.py    # P3 养成
-python sidecar/test_body.py           # P4 身体图式
-node test_host.mjs                    # L2 插件宿主
-```
+## 致谢与许可
 
-设计文档见 `docs/`：`LAAP-BODY-SCHEMA.md`（身体图式与神经接线）、
-`LAAP-KERNEL-INTEGRATION-PLAN.md`（P0-P4 路线与验收）。仓库内的 `docs/` 是副本，
-原始文档在 workspace 根目录。
-
-### vendored 内核说明
-
-`vendor/laap_kernel/` 是 LAAP Cognitive Kernel 0.2.0 的副本（Apache 2.0，见 NOTICE）：
-纯标准库、事件溯源、身份账本、治理与安全 RSI。只做了 import 前缀重写，逻辑未改。
+- 认知内核来自 [laap-AGI](https://github.com/lorryjovens-hub/laap-AGI) 与 LAAP Cognitive Kernel 0.2.0（Apache 2.0，见 [NOTICE](NOTICE)）。
+- 本仓库代码以 **Apache 2.0** 发布（见 [LICENSE](LICENSE)）。
+- 插件运行于 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)。
 
 ---
 
-[![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
+<p align="center">
+  <a href="https://github.com/deepseek-ai/deepseek-harness"><img src="https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white" alt="powered by dsh"></a>
+</p>
 
-如果这个插件对你有用，欢迎在 GitHub 上给它一个 ★；在 DSH 插件生态里它属于 **Host 插件**（`cordis.patch.yml` bundle patch），不是 dsh-go 原生插件。
+<p align="center"><sub>如果它让你的 agent 变得更像「一直活着」而不是「每次重新开始」，欢迎点个 ★</sub></p>

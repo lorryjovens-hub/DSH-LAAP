@@ -17,3 +17,5 @@ __pycache__/
 
 # 本地测试临时目录
 /tmp/
+.venv-laap/
+*.pyc
