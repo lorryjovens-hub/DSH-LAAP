@@ -2427,6 +2427,8 @@ def main() -> int:
                     "ingest": lambda peer, text: life.perceive(text, role="user"),
                     "drift": life.drift,
                     "body_action": _body_action,
+                    "purpose_dispatch": lambda channel, topic: life.purpose.dispatch(channel, topic),
+                    "purpose_resolve": lambda item_id, accepted, note: life.purpose.resolve(item_id, accepted, note),
                 },
                 port=body_port,
             )

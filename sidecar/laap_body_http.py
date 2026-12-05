@@ -55,6 +55,21 @@ class BodyServer:
         if method == "POST" and path == "/tick":
             drift = self.callbacks.get("drift")
             return {"ok": True, "result": drift() if drift else None}
+        if method == "POST" and path == "/purpose/dispatch":
+            channel = str(payload.get("channel") or "")
+            topic = str(payload.get("topic") or "")
+            dispatch = self.callbacks.get("purpose_dispatch")
+            if not channel:
+                return {"ok": False, "error": "dispatch 需要 channel"}
+            return {"ok": True, "dispatched": dispatch(channel, topic) if dispatch else None}
+        if method == "POST" and path == "/purpose/resolve":
+            item_id = str(payload.get("id") or "")
+            accepted = bool(payload.get("accepted"))
+            note = str(payload.get("note") or "")
+            resolve = self.callbacks.get("purpose_resolve")
+            if not item_id:
+                return {"ok": False, "error": "resolve 需要 id"}
+            return {"ok": True, "resolved": resolve(item_id, accepted, note) if resolve else None}
         if method == "POST" and path == "/body/action":
             action = str(payload.get("action") or "")
             result = str(payload.get("result") or "ok")

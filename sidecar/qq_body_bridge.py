@@ -146,9 +146,18 @@ class QQBodyBridge:
             payload = {"user_id": int(peer), "message": text}
         try:
             reply = self._post(url, payload)
+            self._record_body("qq.send", "ok")
             return {"ok": True, "reply": reply}
         except Exception as exc:  # noqa: BLE001
+            self._record_body("qq.send", "fail")
             return {"ok": False, "error": str(exc)}
+
+    def _record_body(self, action: str, result: str) -> None:
+        """把发送结果记进 LAAP 身体图式；LAAP 不在也不影响发消息。"""
+        try:
+            self._post(f"{self.laap_url}/body/action", {"action": action, "result": result})
+        except Exception:  # noqa: BLE001
+            pass
 
     # ── 服务 ──────────────────────────────────────────────────────────
     def serve_forever(self, host: str = "127.0.0.1", port: int = 8792) -> ThreadingHTTPServer:

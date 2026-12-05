@@ -69,6 +69,7 @@ def test_private_ingest_and_send():
         assert onebot_hits[0]["body"] == {"user_id": 3572375055, "message": "我还好，刚在长身体。"}
 
         assert bridge.status()["inbox"] == 1
+        assert any(h["path"] == "/body/action" and h["body"]["result"] == "ok" for h in laap_hits), laap_hits
         print("private ingest+send ok")
     finally:
         laap.shutdown()

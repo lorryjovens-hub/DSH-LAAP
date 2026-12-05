@@ -68,6 +68,40 @@ def test_routes():
         server.stop()
 
 
+def test_purpose_routes():
+    calls = {"dispatch": [], "resolve": []}
+
+    def dispatch(channel, topic):
+        calls["dispatch"].append((channel, topic))
+        return {"id": "p1", "channel": channel, "topic": topic}
+
+    def resolve(item_id, accepted, note):
+        calls["resolve"].append((item_id, accepted, note))
+        return {"id": item_id, "accepted": accepted}
+
+    server = BodyServer({"purpose_dispatch": dispatch, "purpose_resolve": resolve}, port=0)
+    server.start()
+    port = server.port_actual
+    try:
+        res = call(port, "POST", "/purpose/dispatch", {"channel": "curious", "topic": "数字生命"})
+        assert res["ok"] is True and res["dispatched"]["channel"] == "curious"
+        assert calls["dispatch"] == [("curious", "数字生命")]
+
+        bad = call(port, "POST", "/purpose/dispatch", {"topic": "x"})
+        assert bad["ok"] is False, "缺 channel 应拒绝"
+
+        res2 = call(port, "POST", "/purpose/resolve", {"id": "p1", "accepted": True, "note": "她爱听"})
+        assert res2["ok"] is True and res2["resolved"]["accepted"] is True
+        assert calls["resolve"] == [("p1", True, "她爱听")]
+
+        bad2 = call(port, "POST", "/purpose/resolve", {"accepted": False})
+        assert bad2["ok"] is False, "缺 id 应拒绝"
+        print("purpose routes ok")
+    finally:
+        server.stop()
+
+
 if __name__ == "__main__":
     test_routes()
+    test_purpose_routes()
     print("BODY-HTTP ALL PASS")
