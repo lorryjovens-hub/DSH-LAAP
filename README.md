@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="license">
   <img src="https://img.shields.io/badge/python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="python">
   <img src="https://img.shields.io/badge/node-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="node">
-  <img src="https://img.shields.io/badge/version-0.5.0-brightgreen?style=flat-square" alt="version">
+  <img src="https://img.shields.io/badge/version-0.6.0-brightgreen?style=flat-square" alt="version">
 </p>
 
 **DSH-LAAP 是一个 DeepSeek Harness（DSH）的 Cordis Host 插件**：它把 LAAP（Living Agent Application Protocol，活体智能体协议）的认知内核接进 DSH 的 agent 循环，让模型在会话之间拥有**连续的内在状态**——会饿、会在意、会承诺、会记得自己做过什么、也会承认自己不确定。
@@ -134,7 +134,35 @@ python sidecar/test_predict.py        # 预测环
 python sidecar/test_eval.py           # 外部真值
 python sidecar/test_workspace.py      # 显著性竞争
 python sidecar/test_offline.py        # 离线演化
-python sidecar/test_memory_quality.py # 巩固质量
+python sidecar/test_memory_quality.py
+# v0.6 内核与总线
+python sidecar/test_kernels.py
+python sidecar/test_bus.py # 巩固质量
+```
+
+## 8 内核与认知总线（v0.6.0）
+
+按「先收敛成内核、再谈扩展」的原则，把现有器官登记成 8 个内核并做体检（不新增器官）：
+
+| 内核 | 模块 | 状态 |
+|---|---|---|
+| 生命 | 身份锚、状态原子写、连续性指纹 | wired |
+| 认知 | 显著性竞争工作空间、意识流、元认知 | wired |
+| 记忆 | 三层记忆、自传体、加密库、养成 | wired |
+| 模型 | 世界模型、自我模型、内核影子 | wired |
+| 能动 | setpoint 需求、内驱→意图→承诺、价值仲裁 | wired |
+| 行动 | 11 个 DSH 能力（L0–L3）、四感、恢复策略 | wired |
+| 学习 | 预测—核验—Brier、外部真值、技能统计 | wired |
+| 演化 | vendored 安全 RSI / 治理 / 规划模块 | partial（可审计，未接运行时） |
+
+配套 `laap_bus.py`：类型化事件 + append-only 事件溯源 + topic→kernel 归属 + 重放。
+认知回路按 10 段逐段体检，结果注入给模型（`我的构造：8 内核已接 N 个，认知回路 X/10 段`），
+缺哪段一目了然。完整对照（含与 GPT 方案的收敛/分歧）见
+[`docs/ARCHITECTURE-ASI-MAPPING.md`](docs/ARCHITECTURE-ASI-MAPPING.md)。
+
+```bash
+python sidecar/test_kernels.py   # 8 内核归属、体检、能力注册表、回路
+python sidecar/test_bus.py       # 事件总线、订阅、重放、落盘
 ```
 
 ## 快速开始
@@ -188,7 +216,7 @@ node test_host.mjs
 python scripts/metrics.py
 ```
 
-十一套测试全部 PASS 才算装好；体检指标样本不足时会如实标注，不会编数。
+十三套测试全部 PASS 才算装好；体检指标样本不足时会如实标注，不会编数。
 
 ## 工具
 
@@ -261,7 +289,7 @@ dsh-laap/
 | P3 养成记忆 | `laap_cultivation`：对话沉淀 → 语义事实（evidence 门槛）→ 人格三要素 |
 | P4 主动性 + 身体 | 饿了 → 意图 → 内核 L2 目标 → 说出口 → 结掉；身体图式接 DSH 工具 |
 
-设计文档：`docs/LAAP-BODY-SCHEMA.md`（身体图式与神经接线）、`docs/LAAP-KERNEL-INTEGRATION-PLAN.md`（P0–P4 路线与验收）、[`docs/CONSCIOUSNESS-ARCHITECTURE-ASSESSMENT.md`](docs/CONSCIOUSNESS-ARCHITECTURE-ASSESSMENT.md)（意识架构完整性评估：六维打分、理论对齐度、五个关键裂缝、评估协议）。
+设计文档：`docs/LAAP-BODY-SCHEMA.md`（身体图式与神经接线）、`docs/ARCHITECTURE-ASI-MAPPING.md`（8 内核落点与认知回路体检）、`docs/LAAP-KERNEL-INTEGRATION-PLAN.md`（P0–P4 路线与验收）、[`docs/CONSCIOUSNESS-ARCHITECTURE-ASSESSMENT.md`](docs/CONSCIOUSNESS-ARCHITECTURE-ASSESSMENT.md)（意识架构完整性评估：六维打分、理论对齐度、五个关键裂缝、评估协议）。
 
 ## 架构完整性（自评）
 
@@ -289,6 +317,7 @@ dsh-laap/
 - [x] 显著性竞争工作空间（候选池 + top-k + 抑制）
 - [x] 离线分段演化（按小时补算 + 睡眠期巩固 + 归来摘要）
 - [x] 巩固质量（最长频繁子串，专有名词不碎）
+- [x] 8 内核归属 + 认知总线（事件溯源 + 能力注册表 + 回路体检）
 - [x] 内驱闭环 + 承诺台账 + 自传体自我
 - [x] 认知内核影子 → 状态接管 → 反馈回写
 - [x] 身体图式（11 能力 / 四感 / 恢复策略）

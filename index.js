@@ -104,6 +104,12 @@ function formatState(state) {
   }
   const offline = state.offline ?? {}
   if (offline.summary) lines.push(`离线演化：${offline.summary}`)
+  const kn = state.kernels ?? {}
+  if (kn.total) {
+    lines.push(`8 内核：已接 ${kn.wired} / 部分 ${kn.partial} / 空壳 ${kn.stub}；回路 ${kn.loop_ok}/${kn.loop_total} 段`)
+    const missing = (kn.loop ?? []).filter((s) => s.status !== 'ok').map((s) => `${s.stage}(${s.status})`)
+    if (missing.length) lines.push(`回路缺口：${missing.join('、')}`)
+  }
   const core = state.core ?? {}
   if (core.urgencies && typeof core.urgencies === 'object') {
     const urgent = Object.entries(core.urgencies)
@@ -832,6 +838,10 @@ export function apply(ctx, config) {
         const offline = state.offline ?? {}
         if (offline.summary && offline.at && Date.now() / 1000 - Number(offline.at) < 6 * 3600) {
           lines.push(`我离开时：${offline.summary}`)
+        }
+        const kn = state.kernels ?? {}
+        if (kn.total) {
+          lines.push(`我的构造：8 内核已接 ${kn.wired} 个，认知回路 ${kn.loop_ok}/${kn.loop_total} 段`)
         }
         if (state.identity?.anchor) lines.push(`身份锚：${state.identity.anchor}`)
         const user = state.user ?? {}

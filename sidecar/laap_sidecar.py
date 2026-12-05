@@ -28,7 +28,7 @@ import time
 import traceback
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from laap_core import CoreDynamics, SetpointPsiEngine
 from laap_identity import format_anchor, load_identity
@@ -41,6 +41,8 @@ from laap_world import WorldView
 from laap_workspace import SalienceWorkspace
 from laap_eval import GroundTruth
 from laap_predict import PredictionLedger
+from laap_bus import CognitiveBus
+from laap_kernels import KernelRegistry
 
 LOG_PREFIX = "[laap-sidecar]"
 
@@ -223,6 +225,17 @@ class LaapLifeform:
             self.workspace = SalienceWorkspace(self.state_dir / "workspace" / "state.json")
         except Exception as exc:  # noqa: BLE001
             log("closure layers init failed:", repr(exc))
+
+        # 8 内核 + 认知总线（GPT §十四 的工程收敛：模块归属 + 事件溯源 + 回路体检）
+        self.bus = None
+        self.kernels = None
+        try:
+            self.bus = CognitiveBus(self.state_dir)
+            self.kernels = KernelRegistry(bus=self.bus)
+            self._wire_kernels()
+            self._refresh_loop()
+        except Exception as exc:  # noqa: BLE001
+            log("kernel registry init failed:", repr(exc))
 
         log(f"ready persona={self.persona.get('name')} state={self.state_file}")
 
@@ -850,10 +863,212 @@ class LaapLifeform:
                 self.mem_ext.forget(now)
         except Exception as exc:  # noqa: BLE001
             log("memory maintenance failed:", repr(exc))
+        reflected = self._mirror_intention(intention.to_dict()) if intention else None
+        if reflected:
+            self._emit("agency.intention", {"drive": reflected.get("drive"), "urgency": reflected.get("urgency")})
         self._refresh_workspace()
+        self._refresh_loop()
         self._save()
-        return self._mirror_intention(intention.to_dict()) if intention else None
+        return reflected
 
+
+    # ── 8 内核 + 总线 ──────────────────────────────────────────────────
+    def _emit(self, topic: str, payload: Optional[Dict[str, Any]] = None) -> None:
+        bus = getattr(self, "bus", None)
+        if bus is None:
+            return
+        try:
+            bus.publish(topic, payload or {})
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _kernel_for_capability(capability_id: str) -> str:
+        cid = str(capability_id or "")
+        if cid.startswith("memory."):
+            return "memory"
+        if cid in ("state.inspect", "lifecycle"):
+            return "life"
+        if cid.startswith("world."):
+            return "model"
+        if cid.startswith("schedule."):
+            return "agency"
+        return "action"
+
+    def _evolution_view(self) -> Dict[str, Any]:
+        view: Dict[str, Any] = {
+            "agent_id": str(getattr(getattr(self, "kernel_shadow", None), "agent_id", "") or ""),
+            "modules": [],
+        }
+        try:
+            import importlib
+
+            for name in (
+                "laap_kernel.agi.evolution.safe_rsi",
+                "laap_kernel.agi.governance",
+                "laap_kernel.agi.planning",
+            ):
+                try:
+                    importlib.import_module(name)
+                    view["modules"].append(name.rsplit(".", 1)[-1])
+                except Exception:  # noqa: BLE001
+                    continue
+        except Exception:  # noqa: BLE001
+            pass
+        return view
+
+    def _wire_kernels(self) -> None:
+        """把真实模块登记进 8 个内核；provider 返回的都是活读数，不是声明。"""
+        registry = self.kernels
+        if registry is None:
+            return
+
+        def safe(fn):
+            def provider():
+                try:
+                    return fn()
+                except Exception as exc:  # noqa: BLE001
+                    return {"error": str(exc)[:80]}
+
+            return provider
+
+        # 01 生命内核
+        registry.wire(
+            "life",
+            "laap_identity",
+            safe(lambda: {"anchor": format_anchor(self.identity) or "", "fingerprint": self.identity.get("anchor_fingerprint")}),
+            "身份锚（只读公开字段）",
+        )
+        registry.wire(
+            "life",
+            "sidecar_state",
+            safe(lambda: {"turns": self.turns, "schema": self.STATE_VERSION, "continuity": self.continuity[:24]}),
+            "状态持久化 + 连续性指纹",
+        )
+        registry.wire(
+            "life",
+            "kernel_identity",
+            safe(lambda: {"agent_id": self._evolution_view().get("agent_id")}),
+        )
+        # 02 认知内核
+        registry.wire("cognitive", "laap_workspace", safe(lambda: self.workspace.summary() if self.workspace else {}), "显著性竞争")
+        registry.wire(
+            "cognitive",
+            "conscious_stream",
+            safe(lambda: {"frames": len(getattr(self.cs, "frames", []) or []), "attention": self._attention()}),
+        )
+        registry.wire("cognitive", "laap_meta", safe(lambda: {"bias": self.meta.bias_line()}))
+        # 03 记忆内核
+        registry.wire("memory", "laap_memory_ext", safe(lambda: self.mem_ext.stats()))
+        registry.wire("memory", "cultivation", safe(lambda: self.cultivation.summary() if self.cultivation else {}))
+        registry.wire("memory", "vault", safe(lambda: self._vault_stats()))
+        # 04 模型内核
+        registry.wire("model", "laap_world", safe(lambda: self.world.summary()))
+        registry.wire("model", "self_view", safe(lambda: self.self_view.calibration()))
+        registry.wire("model", "kernel_shadow", safe(lambda: self._kernel_view()), "内核世界模型影子")
+        # 05 能动内核
+        registry.wire("agency", "laap_core", safe(lambda: self.psi.snapshot().get("urgencies")), "setpoint 需求剥夺")
+        registry.wire(
+            "agency",
+            "laap_drive",
+            safe(
+                lambda: {
+                    "pending": (self.drive.status().get("pending") or {}).get("action"),
+                    "open": len(self.drive.status().get("open_commitments") or []),
+                }
+            ),
+        )
+        registry.wire("agency", "values", safe(lambda: self.self_view.values_summary()))
+        # 06 行动内核
+        registry.wire("action", "laap_body", safe(lambda: self.body.summary() if self.body else {}), "11 能力 L0-L3")
+        # 07 学习内核
+        registry.wire("learning", "laap_predict", safe(lambda: self.predictor.stats_view() if self.predictor else {}))
+        registry.wire("learning", "laap_eval", safe(lambda: self.ground_truth.stats_view() if self.ground_truth else {}))
+        # 08 演化内核
+        registry.wire("evolution", "kernel_rsi", safe(lambda: self._evolution_view()), "vendored RSI/治理模块")
+        # 能力注册表：DSH 能力 → 内核归属
+        try:
+            if self.body is not None:
+                for cid in self.body.capability_ids():
+                    cap = self.body.get_capability(cid) or {}
+                    registry.bind_capability(
+                        cid,
+                        self._kernel_for_capability(cid),
+                        executor=str(cap.get("executor") or "dsh"),
+                        risk=str(cap.get("risk") or ""),
+                    )
+        except Exception as exc:  # noqa: BLE001
+            log("capability bind failed:", repr(exc))
+
+    def _loop_stages(self) -> List[Tuple[str, str, str]]:
+        stages: List[Tuple[str, str, str]] = []
+        needs = {}
+        try:
+            needs = self._needs()
+        except Exception:  # noqa: BLE001
+            needs = {}
+        stages.append(("感知", "ok" if (self.turns or self.narrative) else "partial", f"感知 {self.turns} 轮 / 叙事 {len(self.narrative)} 条"))
+        world = {}
+        try:
+            world = self.world.summary() or {}
+        except Exception:  # noqa: BLE001
+            world = {}
+        stages.append(
+            (
+                "世界/自我建模",
+                "ok" if world.get("available") and (world.get("entities") is not None) else "partial",
+                f"实体 {world.get('entities', 0)} / 关系 {world.get('relations', 0)}",
+            )
+        )
+        stages.append(("需求/目标", "ok" if needs else "missing", f"{len(needs)} 维需求 + 内驱竞争"))
+        workspace = {}
+        try:
+            workspace = self.workspace.summary() if self.workspace else {}
+        except Exception:  # noqa: BLE001
+            workspace = {}
+        stages.append(
+            (
+                "工作空间",
+                "ok" if workspace.get("candidates") else "partial",
+                f"候选 {workspace.get('candidates', 0)}，注入 {len(workspace.get('items') or [])}",
+            )
+        )
+        stages.append(("推理", "partial", "推理由 DSH 语言皮层承担，无独立推理器"))
+        stages.append(("规划", "partial", "意图=单步决策；多步规划器未接"))
+        body = {}
+        try:
+            body = self.body.summary() if self.body else {}
+        except Exception:  # noqa: BLE001
+            body = {}
+        stages.append(("行动", "ok" if body.get("capabilities") else "missing", f"{body.get('capabilities', 0)} 个 DSH 能力"))
+        truth = {}
+        try:
+            truth = self.ground_truth.stats_view() if self.ground_truth else {}
+        except Exception:  # noqa: BLE001
+            truth = {}
+        stages.append(("反馈", "ok" if truth.get("independent") else "partial", f"独立核验 {truth.get('independent', 0)} 次"))
+        maintenance = {}
+        try:
+            maintenance = self.mem_ext.stats() or {}
+        except Exception:  # noqa: BLE001
+            maintenance = {}
+        stages.append(
+            (
+                "记忆/学习",
+                "ok" if maintenance.get("consolidation_count") else "partial",
+                f"巩固 {maintenance.get('consolidation_count', 0)} 次",
+            )
+        )
+        stages.append(("自我修改", "partial", "校准/需求会改状态；代码级 RSI 未接（只有 vendored 安全 RSI 模块）"))
+        return stages
+
+    def _refresh_loop(self) -> None:
+        if getattr(self, "kernels", None) is None:
+            return
+        try:
+            self.kernels.set_loop(self._loop_stages())
+        except Exception as exc:  # noqa: BLE001
+            log("loop assessment failed:", repr(exc))
 
     # ── G1/G2/G4/G5：闭环层 ───────────────────────────────────────────
     def _advance_offline(self, now: Optional[float] = None) -> Dict[str, Any]:
@@ -933,6 +1148,7 @@ class LaapLifeform:
             "summary": summary,
             "at": now,
         }
+        self._emit("life.offline", {"hours": round(hours, 1), "stepped": steps, "consolidated": consolidated})
         try:
             self.wm.add(summary, salience=0.6, source="offline")
             self.cs.update_narrative(summary, significance=0.5)
@@ -1093,7 +1309,16 @@ class LaapLifeform:
         if getattr(self, "workspace", None) is None:
             return {}
         try:
-            return self.workspace.compete(self._workspace_candidates())
+            result = self.workspace.compete(self._workspace_candidates())
+            self._emit(
+                "cognitive.workspace",
+                {
+                    "candidates": result.get("candidates"),
+                    "winners": [item.get("kind") for item in (result.get("winners") or [])][:4],
+                    "margin": result.get("margin"),
+                },
+            )
+            return result
         except Exception as exc:  # noqa: BLE001
             log("workspace compete failed:", repr(exc))
             return {}
@@ -1124,6 +1349,7 @@ class LaapLifeform:
             except Exception as exc:  # noqa: BLE001
                 log("predict failed:", repr(exc))
         self._pre_by_tool[tool] = pre
+        self._emit("learning.prediction", {"tool": tool, "capability": capability, "p": record.get("p")})
         return {"ok": True, "prediction": record, "capability": capability, "pre": pre}
 
     def tool_verify(self, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -1183,7 +1409,18 @@ class LaapLifeform:
                 self.self_view.attribute(f"工具 {tool} 的执行结果", did_i_cause=True, confidence=0.5)
             except Exception:  # noqa: BLE001
                 pass
+        self._emit(
+            "learning.verification",
+            {
+                "tool": tool,
+                "ok": bool(ok),
+                "brier": verification.get("brier"),
+                "independent": bool(verdict.get("independent")),
+                "score": verdict.get("score"),
+            },
+        )
         self._refresh_workspace()
+        self._refresh_loop()
         self._save(force=True)
         return {
             "ok": True,
@@ -1317,7 +1554,12 @@ class LaapLifeform:
             self.drive.tick()
         except Exception as exc:  # noqa: BLE001
             log("drive tick failed:", repr(exc))
+        self._emit(
+            "perception.user" if role == "user" else "perception.tool",
+            {"chars": len(text), "role": role, "intensity": round(float(intensity), 2)},
+        )
         self._refresh_continuity()
+        self._refresh_loop()
         self._save()
         # 身体图式：外感受（用户/工具信号）+ 内感受（需求）
         if getattr(self, "body", None) is not None:
@@ -1611,6 +1853,8 @@ class LaapLifeform:
                 self.kernel_shadow.on_observe({"success": bool(success), "capability": "conversation"})
             except Exception as exc:  # noqa: BLE001
                 log("kernel observe failed:", repr(exc))
+        self._emit("agency.outcome", {"success": bool(success), "connection": bool(connection)})
+        self._refresh_loop()
         return {
             "ok": True,
             "reflection": reflection,
@@ -1757,11 +2001,13 @@ class LaapLifeform:
         return {"ok": True, **self.self_view.check_action(action)}
 
     def consolidate(self) -> Dict[str, Any]:
+        self._emit("memory.consolidate", {})
         result = self.mem_ext.consolidate()
         self._save(force=True)
         return {**result, "state": self.state()}
 
     def forget(self) -> Dict[str, Any]:
+        self._emit("memory.forget", {})
         result = self.mem_ext.forget()
         self._save(force=True)
         return {**result, "state": self.state()}
@@ -1926,6 +2172,8 @@ class LaapLifeform:
             "cultivation": self.cultivation.summary() if getattr(self, "cultivation", None) is not None else {},
             "body": self.body.summary() if getattr(self, "body", None) is not None else {},
             "kernel": self._kernel_view(),
+            "kernels": self.kernels.snapshot() if getattr(self, "kernels", None) is not None else {},
+            "bus": self.bus.summary() if getattr(self, "bus", None) is not None else {},
             "as_of": now_iso(),
         }
 
@@ -2035,6 +2283,15 @@ def dispatch(life: LaapLifeform, op: str, params: Dict[str, Any]) -> Any:
         return life.tool_predict(params)
     if op == "tool_verify":
         return life.tool_verify(params)
+    if op == "kernels":
+        if life.kernels is None:
+            return {"ok": False, "error": "kernel registry unavailable"}
+        life._refresh_loop()  # noqa: SLF001
+        return {"ok": True, **life.kernels.snapshot()}
+    if op == "bus":
+        if life.bus is None:
+            return {"ok": False, "error": "bus unavailable"}
+        return {"ok": True, **life.bus.summary(), "recent": life.bus.replay(int(params.get("limit") or 10))}
     if op == "workspace":
         return {"ok": True, "workspace": life._refresh_workspace()}  # noqa: SLF001
     if op == "consolidate":
