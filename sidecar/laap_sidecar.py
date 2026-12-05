@@ -2405,6 +2405,36 @@ def main() -> int:
         sys.stdout.flush()
         return 1
 
+    # ── 身体接口：外部模块（NapCat / 无障碍桥 / 视频流水线）经回环 HTTP 和内核说话 ──
+    body_port = int(os.environ.get("LAAP_BODY_PORT") or 8791)
+    if body_port:
+        try:
+            from laap_body_http import start_body_server
+
+            def _body_action(action: str, result: str):
+                ok = str(result) == "ok"
+                try:
+                    cap = life.body.capability_for_tool(str(action)) or str(action)
+                    life.body.record_action(cap, success=bool(ok))
+                except Exception:  # noqa: BLE001
+                    pass
+                return {"action": action, "result": "ok" if ok else "fail"}
+
+            _server = start_body_server(
+                {
+                    "state": life.state,
+                    "intent": lambda: life.intent(force=False),
+                    "ingest": lambda peer, text: life.perceive(text, role="user"),
+                    "drift": life.drift,
+                    "body_action": _body_action,
+                },
+                port=body_port,
+            )
+            if _server is not None:
+                log(f"body http listening on 127.0.0.1:{_server.port_actual}")
+        except Exception as exc:  # noqa: BLE001
+            log("body http failed:", repr(exc))
+
     for line in sys.stdin:
         line = line.strip()
         if not line:
