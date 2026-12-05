@@ -33,6 +33,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from laap_core import CoreDynamics, SetpointPsiEngine
 from laap_identity import format_anchor, load_identity
 from laap_drive import DriveEngine
+from laap_purpose import PurposeEngine
 from laap_expr import Bond, ExpressionStyle
 from laap_memory_ext import MemoryExt, SemanticIndex, WorkingMemory
 from laap_meta import MetaView
@@ -376,6 +377,7 @@ class LaapLifeform:
         """驱动层 / 自我层 / 记忆扩展 / 身份锚 —— 全部从持久化恢复。"""
         persisted = self.persisted or {}
         self.drive = DriveEngine(self.psi.core, persisted.get("drives") or {})
+        self.purpose = PurposeEngine(persisted.get("purpose") or {})
         self.self_view = SelfView(self.self_model, self.persona, persisted.get("self_view") or {})
         self.mem_ext = MemoryExt(self.episodic, self.semantic, persisted.get("memory_ext") or {})
         self.wm = WorkingMemory(persisted.get("working_memory") or [])
@@ -810,6 +812,7 @@ class LaapLifeform:
             },
             "core": self.psi.core.to_dict(),
             "drives": self.drive.to_dict(),
+            "purpose": self.purpose.to_dict(),
             "self_view": {**self.self_view.to_dict(), "calibration": self.self_view.calibration()},
             "memory_ext": self.mem_ext.to_dict(),
             "last_seen": time.time(),
@@ -860,6 +863,10 @@ class LaapLifeform:
         except Exception as exc:  # noqa: BLE001
             log("drive tick failed:", repr(exc))
             intention = None
+        try:
+            self.purpose.tick()
+        except Exception as exc:  # noqa: BLE001
+            log("purpose tick failed:", repr(exc))
         # 隔一段时间做一次巩固/遗忘（离开对话的时间也要过）
         now = time.time()
         try:
@@ -1917,11 +1924,29 @@ class LaapLifeform:
         except Exception as exc:  # noqa: BLE001
             log("intent failed:", repr(exc))
         pending = self._mirror_intention(winner.to_dict() if winner else (self.drive.pending or None))
+        purpose_cands = []
+        try:
+            purpose_cands = self.purpose.candidates()
+            if not pending and purpose_cands:
+                top = purpose_cands[0]
+                pending = {
+                    "id": f"purpose:{top['channel']}",
+                    "drive": top["channel"],
+                    "action": top["label"],
+                    "urgency": round(float(top["drive"]), 3),
+                    "why": top["why"],
+                    "kind": "purpose",
+                    "surfaced_at": time.time(),
+                }
+        except Exception as exc:  # noqa: BLE001
+            log("purpose candidates failed:", repr(exc))
         return {
             "ok": True,
             "intention": pending,
+            "purpose_candidates": purpose_cands,
             "open_commitments": self.drive.open_commitments(),
             "drive": self.drive.status(),
+            "purpose": self.purpose.status(),
             "state": self.state(),
         }
 
@@ -2169,6 +2194,7 @@ class LaapLifeform:
             "self": sm_stats,
             "core": self.psi.snapshot(),
             "drive": self.drive.status(),
+            "purpose": self.purpose.status(),
             "self_view": {
                 "headline": self.self_view.headline(),
                 "values": self.self_view.values_summary(),
