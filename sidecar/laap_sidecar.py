@@ -219,6 +219,11 @@ class LaapLifeform:
             self._last_seen = float((self.persisted or {}).get("last_seen") or 0.0)
         except Exception:  # noqa: BLE001
             self._last_seen = 0.0
+        # 生命线：跨进程的「我还活着」账本（醒来次数、离开时长、下次想醒的间隔）
+        try:
+            self._lifeline: Dict[str, Any] = dict((self.persisted or {}).get("lifeline") or {})
+        except Exception:  # noqa: BLE001
+            self._lifeline = {}
         try:
             self.ground_truth = GroundTruth(self.state_dir)
             self.predictor = PredictionLedger(self.state_dir)
@@ -808,6 +813,7 @@ class LaapLifeform:
             "self_view": {**self.self_view.to_dict(), "calibration": self.self_view.calibration()},
             "memory_ext": self.mem_ext.to_dict(),
             "last_seen": time.time(),
+            "lifeline": getattr(self, "_lifeline", {}),
             "offline": getattr(self, "_offline_report", {}),
             "predict": self.predictor.stats_view() if getattr(self, "predictor", None) is not None else {},
             "ground_truth": self.ground_truth.stats_view() if getattr(self, "ground_truth", None) is not None else {},
@@ -1070,6 +1076,35 @@ class LaapLifeform:
         except Exception as exc:  # noqa: BLE001
             log("loop assessment failed:", repr(exc))
 
+    # ── 生命线：跨进程的「我还活着」账本 ─────────────────────────────
+    def _next_wake_seconds(self, urgency: Optional[float] = None) -> int:
+        """自适应唤醒：越饿醒得越早（30 分钟 ~ 6 小时），不让主动性被固定闹钟卡死。"""
+        if urgency is None:
+            try:
+                snap = self.psi.snapshot()
+                urgency = float((snap.get("urgencies") or {}).get("autonomy") or 0.0)
+            except Exception:  # noqa: BLE001
+                urgency = 0.0
+        urgency = max(0.0, min(1.0, float(urgency)))
+        span = 21600.0 * (1.0 - 0.75 * urgency)
+        return int(max(1800.0, min(21600.0, span)) // 60 * 60)
+
+    def _note_lifeline(self, gap: float, now: float) -> None:
+        """每轮登记一次：醒了几次、累计在线多久、下次什么时候想醒。"""
+        try:
+            prev = dict(getattr(self, "_lifeline", {}) or {})
+            step_gap = max(0.0, min(float(gap), 24 * 3600.0))
+            self._lifeline = {
+                "wake_count": int(prev.get("wake_count", 0) or 0) + 1,
+                "last_active_at": now,
+                "last_active_iso": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)),
+                "last_gap_s": round(step_gap, 1),
+                "active_hours_total": round(float(prev.get("active_hours_total", 0) or 0) + step_gap / 3600.0, 2),
+                "next_wake_seconds": self._next_wake_seconds(),
+            }
+        except Exception as exc:  # noqa: BLE001
+            log("lifeline note failed:", repr(exc))
+
     # ── G1/G2/G4/G5：闭环层 ───────────────────────────────────────────
     def _advance_offline(self, now: Optional[float] = None) -> Dict[str, Any]:
         """离线分段演化（G4）：人不在的时候，时间也要真的过。
@@ -1082,6 +1117,7 @@ class LaapLifeform:
         last = float(getattr(self, "_last_seen", 0.0) or 0.0)
         self._last_seen = now
         gap = max(0.0, now - last)
+        self._note_lifeline(gap if last > 0 else 0.0, now)
         if last <= 0:
             # 首次启动 / 老版本状态：没有可信的离开时间，不做离线补算
             return {"gap_s": 0, "stepped": 0, "summary": ""}
@@ -2169,6 +2205,7 @@ class LaapLifeform:
             "ground_truth": self.ground_truth.stats_view() if getattr(self, "ground_truth", None) is not None else {},
             "workspace": self.workspace.summary() if getattr(self, "workspace", None) is not None else {},
             "offline": self._offline_report,
+            "lifeline": getattr(self, "_lifeline", {}),
             "cultivation": self.cultivation.summary() if getattr(self, "cultivation", None) is not None else {},
             "body": self.body.summary() if getattr(self, "body", None) is not None else {},
             "kernel": self._kernel_view(),
