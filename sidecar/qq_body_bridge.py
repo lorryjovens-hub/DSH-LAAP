@@ -170,13 +170,31 @@ class QQBodyBridge:
                 try:
                     length = int(self.headers.get("Content-Length") or 0)
                     raw = self.rfile.read(length) if 0 < length <= 2_000_000 else b"{}"
-                    event = json.loads(raw.decode("utf-8") or "{}")
-                    self._send(200, owner.handle_event(event))
+                    body = json.loads(raw.decode("utf-8") or "{}")
+                except Exception as exc:  # noqa: BLE001
+                    self._send(400, {"ok": False, "error": f"bad json: {exc}"})
+                    return
+                try:
+                    path = str(self.path or "/").split("?")[0].rstrip("/") or "/"
+                    if path == "/reply":
+                        peer = str(body.get("peer") or "")
+                        text = str(body.get("text") or "")
+                        kind = str(body.get("kind") or "private")
+                        if not peer or not text:
+                            self._send(400, {"ok": False, "error": "reply 需要 peer 和 text"})
+                            return
+                        self._send(200, owner.send(peer, text, kind=kind))
+                        return
+                    self._send(200, owner.handle_event(body))
                 except Exception as exc:  # noqa: BLE001
                     self._send(500, {"ok": False, "error": str(exc)})
 
             def do_GET(self) -> None:  # noqa: N802
-                self._send(200, {"ok": True, "inbox": len(owner.inbox)})
+                path = str(self.path or "/").split("?")[0].rstrip("/") or "/"
+                if path == "/inbox":
+                    self._send(200, {"ok": True, "items": owner.inbox[-20:]})
+                else:
+                    self._send(200, {"ok": True, "inbox": len(owner.inbox)})
 
         server = ThreadingHTTPServer((host, port), Handler)
         return server

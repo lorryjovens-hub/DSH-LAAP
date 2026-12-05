@@ -128,9 +128,41 @@ def test_http_endpoint():
         srv.shutdown()
 
 
+def test_inbox_and_reply_endpoints():
+    onebot_hits = []
+    onebot = fake_server(onebot_hits)
+    bridge = QQBodyBridge(laap_url="http://127.0.0.1:9", onebot_url=f"http://127.0.0.1:{onebot.server_address[1]}")
+    srv = bridge.serve_forever(port=0)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        event = {"post_type": "message", "message_type": "private", "message_id": 11, "user_id": 3572375055,
+                 "message": [{"type": "text", "data": {"text": "在吗"}}]}
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/", data=json.dumps(event).encode(),
+                                     method="POST", headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=5).read()
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/inbox", timeout=5) as resp:
+            inbox = json.loads(resp.read().decode())
+        assert inbox["items"][-1]["text"] == "在吗", inbox
+
+        reply = json.dumps({"peer": "3572375055", "text": "在的"}).encode()
+        req2 = urllib.request.Request(f"http://127.0.0.1:{port}/reply", data=reply,
+                                      method="POST", headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req2, timeout=5) as resp:
+            out = json.loads(resp.read().decode())
+        assert out["ok"] is True
+        assert onebot_hits[-1]["path"] == "/send_private_msg"
+        print("inbox+reply endpoints ok")
+    finally:
+        srv.shutdown()
+        onebot.shutdown()
+
+
 if __name__ == "__main__":
     test_message_text()
     test_private_ingest_and_send()
     test_group_routing_and_filters()
     test_http_endpoint()
+    test_inbox_and_reply_endpoints()
     print("QQ-BRIDGE ALL PASS")
