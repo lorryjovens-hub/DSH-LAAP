@@ -253,6 +253,7 @@ class PurposeEngine:
     # ── 视图 ──────────────────────────────────────────────────────────
     def status(self) -> Dict[str, Any]:
         now = time.time()
+        top = (self.candidates(now) or [{}])[0]
         return {
             "enabled": bool(self.config.get("enabled", True)),
             "day": self.day,
@@ -260,7 +261,9 @@ class PurposeEngine:
             "max_per_day": int(self.config["max_per_day"]),
             "quiet": in_quiet_hours(now, self.config["quiet_start"], self.config["quiet_end"], self.tz_offset),
             "drives": {ch: round(v, 3) for ch, v in self.drives.items()},
-            "top": (self.candidates(now) or [{}])[0].get("channel", ""),
+            "top": top.get("channel", ""),
+            "top_label": top.get("label", ""),
+            "top_drive": top.get("drive"),
             "pending": len(self.pending),
             "last_fire_at": self.last_fire_at,
             "last_skip": self.last_skip,

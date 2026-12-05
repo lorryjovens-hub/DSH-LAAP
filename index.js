@@ -492,6 +492,15 @@ function extractUserText(message) {
   return parts.join('\n').trim()
 }
 
+const PURPOSE_LABELS = {
+  share: '想分享点什么',
+  ask: '想问一句',
+  invite: '想约你一起做件事',
+  confide: '想说点心里话',
+  curious: '对某件事好奇',
+  followup: '想跟进之前那件事',
+}
+
 export function apply(ctx, config) {
   const cfg = { ...DEFAULT_CONFIG, ...(config ?? {}) }
   const log = (message) => {
@@ -798,6 +807,14 @@ export function apply(ctx, config) {
         const intention = cache.intention ?? state.drive?.pending
         if (intention) {
           lines.push(`我一直想做：${intention.action}（${intention.why}）—— 合适的时候可以提，不用硬提。`)
+        }
+        // 目的机制：想开口的那点冲动（移植自 surfcore 目的引擎；配额/静默已在内核里判过）
+        const purpose = state.purpose ?? {}
+        if (purpose.top && !purpose.quiet) {
+          const label = PURPOSE_LABELS[purpose.top] ?? purpose.top
+          lines.push(
+            `心里有点想说：${label}（${purpose.top} 驱动 ${purpose.top_drive ?? '—'}）—— 时机合适可以提一句，不合适就咽下去，别变成播报。`,
+          )
         }
         const openCommitments = Array.isArray(state.drive?.open_commitments) ? state.drive.open_commitments : []
         if (openCommitments.length) {
