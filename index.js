@@ -280,7 +280,7 @@ function formatIntention(result) {
 const INTENT_TOOL = {
   name: 'laap_intent',
   description:
-    '自己的内驱力入口。action=peek（默认）看「我此刻想做什么、为什么」；commit 把当下的意图接成承诺；close 结掉一个承诺（做完或放弃都要记）；assess 评估自己在某个领域行不行；attribute 记录一件事是不是我造成的。',
+    '自己的内驱力入口。action=peek（默认）看「我此刻想做什么、为什么」；commit 把当下的意图接成承诺；close 结掉一个承诺（做完或放弃都要记）；assess 评估自己在某个领域行不行；gate 在做一件事前问自己「我会不会、我准不准」，返回 verify_first 就先小步验证；attribute 记录一件事是不是我造成的。',
   parameters: {
     type: 'object',
     additionalProperties: false,
@@ -295,6 +295,7 @@ const INTENT_TOOL = {
           'attribute',
           'value_check',
           'decide',
+          'gate',
           'world',
           'meta',
           'bond',
@@ -310,7 +311,7 @@ const INTENT_TOOL = {
       domain: { type: 'string', description: 'assess 时：领域名' },
       event: { type: 'string', description: 'attribute 时：事件描述' },
       did_i_cause: { type: 'boolean', description: 'attribute 时：是不是我造成的' },
-      action_text: { type: 'string', description: 'value_check/decide 时：要做的事' },
+      action_text: { type: 'string', description: 'value_check/decide/gate 时：要做的事' },
       query: { type: 'string', description: 'world 时：要查的东西' },
       hours_away: { type: 'number', description: 'bond 时：多久没说话了' },
     },
@@ -716,6 +717,12 @@ export function apply(ctx, config) {
         const map = { allow: '可以做', confirm: '先问一句再做', refuse: '不做' }
         return `${map[result?.decision] ?? result?.decision}：${result?.because ?? ''}`
       }
+      if (action === 'gate') {
+        const result = await client.request('gate', { action: String(args?.action_text ?? '') })
+        const profile = result?.profile ?? {}
+        if (!result?.verify_first) return `能力自评够了：${profile.domain || '这件事'} 可以做。`
+        return `先小步验证：${result?.because ?? ''}`
+      }
       if (action === 'world') {
         const result = await client.request('world', { query: String(args?.query ?? '') })
         const world = result?.world ?? {}
@@ -823,6 +830,19 @@ export function apply(ctx, config) {
         if (state.self_view?.headline) lines.push(`我眼里的自己：${state.self_view.headline}`)
         if (Array.isArray(state.self_view?.boundaries) && state.self_view.boundaries.length) {
           lines.push(`我的边界：${state.self_view.boundaries.slice(0, 2).join('；')}`)
+        }
+        const selfAssess = Array.isArray(state.self_assess) ? state.self_assess : []
+        const weak = selfAssess.filter((a) => a && a.verdict && a.verdict !== 'ok' && a.verdict !== 'unknown_domain')
+        if (weak.length) {
+          const parts = weak.slice(0, 2).map((a) => {
+            const rate = a.success_rate === null || a.success_rate === undefined ? '' : `，成功率 ${Math.round(a.success_rate * 100)}%`
+            return `${a.domain || '某领域'}（${a.verdict}${rate}）`
+          })
+          lines.push(`我自评还不稳：${parts.join('；')} —— 碰这些先小步验证，别硬上`)
+        }
+        const mm = state.memory_maintenance ?? {}
+        if ((mm.consolidation_count ?? 0) > 0 || (mm.forgotten_count ?? 0) > 0) {
+          lines.push(`记忆维护：固化 ${mm.consolidation_count ?? 0} 次、遗忘 ${mm.forgotten_count ?? 0} 条（留强不留弱）`)
         }
         const wm = Array.isArray(state.working_memory) ? state.working_memory : []
         if (wm.length) lines.push(`心里正放着：${wm.slice(-2).map((i) => i.content).join('；')}`)

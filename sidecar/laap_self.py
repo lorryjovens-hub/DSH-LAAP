@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 # 价值观：显式、带权重、有可检查的规则。冲突时高权重的赢。
 VALUES: List[Dict[str, Any]] = [
@@ -55,6 +55,15 @@ VALUES: List[Dict[str, Any]] = [
         "conflict_markers": ("删掉", "清空", "格式化", "rm -rf", "密码发我"),
     },
 ]
+
+# 行动文本 → 能力域：行动前先问「这个领域我会不会」，而不是等做完才发现不会。
+DOMAIN_HINTS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("shell.exec", ("命令", "shell", "终端", "bash", "apt ", "pip ", "node ", "跑脚本", "执行脚本")),
+    ("conversation.reply", ("回复", "回他", "回她", "群里", "聊天", "安慰", "解释一下")),
+    ("file.write", ("写文件", "改文件", "保存", "提交", "commit", "推上", "push", "打补丁")),
+    ("web.search", ("搜一下", "查一下", "网上", "资料", "搜索", "调研")),
+    ("image.view", ("看图", "图片", "截图", "识别一下")),
+)
 
 # 能力等级排序（vendored ProficiencyLevel 的 value 可能是中文或英文，做兼容）
 _PROFICIENCY_ORDER = {
@@ -193,6 +202,11 @@ class SelfView:
                         verdict = "underconfident"
                     else:
                         verdict = "calibrated"
+            skill = None
+            if ece is not None:
+                skill = round(max(0.0, 1.0 - float(ece)), 3)
+            # 校准差 = 我说知道的程度和实际做到的程度对不上。这种情况下先验证再放大。
+            verify_first = bool(len(records) >= 5 and skill is not None and skill < 0.6)
             return {
                 "actions": actions,
                 "success_rate": round(successes / max(1, actions), 3),
@@ -201,6 +215,8 @@ class SelfView:
                 "ece": ece,
                 "bias": bias,
                 "verdict": verdict,
+                "skill_score": skill,
+                "verify_first": verify_first,
                 "curve_points": len(curve) if isinstance(curve, dict) else None,
             }
         except Exception as exc:  # noqa: BLE001
@@ -248,6 +264,78 @@ class SelfView:
         ordered = sorted(VALUES, key=lambda v: -float(v["weight"]))
         return " > ".join(f"{v['name']}({v['weight']:.2f})" for v in ordered)
 
+    def assess_action(self, action_text: str) -> Dict[str, Any]:
+        """行动前问自己一次：这个领域我会不会？
+
+        结果不是装饰——decide() 会用它在必要时把 allow 降成 verify_first。
+        """
+        text = str(action_text or "")
+        domain = ""
+        for name, keys in DOMAIN_HINTS:
+            if any(k in text for k in keys):
+                domain = name
+                break
+        if not domain:
+            for skill in self.skills():
+                name = str(skill.get("domain") or "")
+                if name and name in text:
+                    domain = name
+                    break
+        if not domain:
+            return {"domain": "", "assessable": False, "verdict": "unknown_domain"}
+        raw = self.assess(domain)
+        level = _level(raw.get("current_proficiency") or raw.get("proficiency"))
+        required = _level(raw.get("required_proficiency") or "competent") or 3
+        rate = raw.get("success_rate")
+        try:
+            rate = None if rate is None else float(rate)
+        except (TypeError, ValueError):
+            rate = None
+        samples = int(raw.get("sample_size") or raw.get("attempts") or raw.get("n") or 0)
+        if raw.get("assessable") is False or raw.get("error"):
+            verdict = "insufficient_data"
+        elif rate is not None and samples >= 3 and rate < 0.7:
+            verdict = "weak"
+        elif level and level < required:
+            verdict = "below_required"
+        else:
+            verdict = "ok"
+        return {
+            "domain": domain,
+            "assessable": bool(raw.get("assessable", True)),
+            "level": level,
+            "required": required,
+            "success_rate": None if rate is None else round(rate, 3),
+            "samples": samples,
+            "verdict": verdict,
+        }
+
+    def competence_gate(self, action_text: str) -> Dict[str, Any]:
+        """把「我有多会」和「我有多准」合起来，给行动一个门槛判断。"""
+        profile = self.assess_action(action_text)
+        cal = self.calibration()
+        reasons: List[str] = []
+        verdict = profile.get("verdict")
+        domain = profile.get("domain") or "这件事"
+        if verdict == "weak":
+            reasons.append(
+                f"我在「{domain}」上成功率只有 {profile.get('success_rate')}（{profile.get('samples')} 次样本）"
+            )
+        elif verdict == "below_required":
+            reasons.append(f"我在「{domain}」上还没到能独立做的程度")
+        elif verdict == "insufficient_data":
+            reasons.append(f"我在「{domain}」上没有足够的成功记录")
+        if cal.get("verify_first"):
+            reasons.append(
+                f"我的预测偏差偏大（技巧分 {cal.get('skill_score')}，{cal.get('samples')} 次样本），先验证再放大"
+            )
+        return {
+            "profile": profile,
+            "calibration": cal,
+            "verify_first": bool(reasons),
+            "because": "；".join(reasons),
+        }
+
     def check_action(self, action_text: str) -> Dict[str, Any]:
         """行动前扫一遍价值观冲突。返回命中的冲突项，不阻断，只提醒。"""
         text = str(action_text or "")
@@ -281,10 +369,19 @@ class SelfView:
         check = self.check_action(action_text)
         conflicts = check.get("conflicts") or []
         if not conflicts:
+            gate = self.competence_gate(action_text)
+            if gate.get("verify_first"):
+                return {
+                    "decision": "verify_first",
+                    "conflicts": [],
+                    "because": gate["because"],
+                    "domain": gate["profile"].get("domain") or "",
+                    "action": str(action_text or "")[:200],
+                }
             return {
                 "decision": "allow",
                 "conflicts": [],
-                "because": "没有碰到价值观红线",
+                "because": "没有碰到价值观红线，能力自评也够",
                 "action": str(action_text or "")[:200],
             }
         conflicts.sort(key=lambda c: -float(c.get("weight") or 0))

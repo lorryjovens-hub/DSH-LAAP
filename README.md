@@ -138,7 +138,23 @@ python sidecar/test_memory_quality.py
 # v0.6 内核与总线
 python sidecar/test_kernels.py
 python sidecar/test_bus.py # 巩固质量
+# v0.7 自我评估进入决策
+python sidecar/test_selfmodel_decision.py
 ```
+
+## 自我评估进入决策（v0.7.0）
+
+v0.6 之前 `self_assess` / `know_what_you_know` / 校准曲线都只写不读，自我认知只是 prompt 里的三个数字。
+v0.7 把「我会不会、我准不准」变成行动门槛：
+
+| 结构 | 行为后果 |
+|---|---|
+| **能力自评** | `laap_self.assess_action()` 把行动文本映射到能力域，调 `self_assess` 得 level / success_rate / samples / verdict |
+| **校准门控** | `calibration()` 新增 `skill_score`（1−ECE）与 `verify_first`（≥5 样本且技巧分 <0.6） |
+| **决策降级** | `decide()` 新增第四种结论 `verify_first`：价值没冲突但自评不够时不放行，要求先小步验证；`refuse`/`confirm` 仍优先 |
+| **每轮可见** | `state()` 输出 `self_assess`（逐域自评）、`commitments`（未结承诺）、`memory_maintenance`（固化/遗忘计数），注入里显示「我自评还不稳：…」 |
+
+`laap_intent action=gate` 是这条链的入口：问一句「这事我会不会」，返回 `verify_first` 就先验证再放大。测试：`sidecar/test_selfmodel_decision.py`。
 
 ## 8 内核与认知总线（v0.6.0）
 

@@ -1985,10 +1985,33 @@ class LaapLifeform:
         }
 
     def decide(self, action: str) -> Dict[str, Any]:
-        """行动前的价值仲裁：allow / confirm / refuse。"""
+        """行动前的价值仲裁：allow / verify_first / confirm / refuse。"""
         result = self.self_view.decide(action)
         self._save(force=True)
         return {"ok": True, **result, "state": self.state()}
+
+    def competence_gate(self, action: str) -> Dict[str, Any]:
+        """只问「我会不会、我准不准」，不做价值仲裁。"""
+        return {"ok": True, **self.self_view.competence_gate(action)}
+
+    def _self_assess_view(self) -> List[Dict[str, Any]]:
+        """把 self_assess 从账本变成可读的自评：哪些域稳、哪些域弱、数据够不够。"""
+        out: List[Dict[str, Any]] = []
+        seen = set()
+        try:
+            skills = self.self_view.skills()
+        except Exception:  # noqa: BLE001
+            skills = []
+        for skill in skills[:4]:
+            domain = str(skill.get("domain") or "")
+            if not domain or domain in seen:
+                continue
+            seen.add(domain)
+            try:
+                out.append(self.self_view.assess_action(domain))
+            except Exception:  # noqa: BLE001
+                continue
+        return out
 
     def world_query(self, query: str) -> Dict[str, Any]:
         return {"ok": True, "world": self.world.summary(), **self.world.query(query)}
@@ -2230,6 +2253,9 @@ class LaapLifeform:
             "predict": self.predictor.stats_view() if getattr(self, "predictor", None) is not None else {},
             "ground_truth": self.ground_truth.stats_view() if getattr(self, "ground_truth", None) is not None else {},
             "workspace": self.workspace.summary() if getattr(self, "workspace", None) is not None else {},
+            "self_assess": self._self_assess_view(),
+            "commitments": self.drive.open_commitments(),
+            "memory_maintenance": self.mem_ext.stats(),
             "offline": self._offline_report,
             "lifeline": getattr(self, "_lifeline", {}),
             "cultivation": self.cultivation.summary() if getattr(self, "cultivation", None) is not None else {},
@@ -2307,6 +2333,8 @@ def dispatch(life: LaapLifeform, op: str, params: Dict[str, Any]) -> Any:
         return life.intent(force=bool(params.get("force")))
     if op == "decide":
         return life.decide(str(params.get("action") or ""))
+    if op == "gate":
+        return life.competence_gate(str(params.get("action") or ""))
     if op == "world":
         if str(params.get("mode") or "query") == "predict":
             return life.world_predict(str(params.get("entity") or ""), float(params.get("horizon") or 1.0))
