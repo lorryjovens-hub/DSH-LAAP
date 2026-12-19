@@ -46,6 +46,8 @@ from laap_eval import GroundTruth, resolve_outcome
 from laap_predict import PredictionLedger
 from laap_bus import CognitiveBus
 from laap_kernels import KernelRegistry
+from laap_contract import TransitionLog, digest as contract_digest, project as project_contract
+from laap_provenance import ProvenanceStore
 
 LOG_PREFIX = "[laap-sidecar]"
 
@@ -165,6 +167,16 @@ class LaapLifeform:
         self.state_dir = state_dir
         self.state_file = state_dir / "lifeform.json"
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.contract_log = None
+        self.provenance = None
+        try:
+            self.contract_log = TransitionLog(state_dir)
+        except Exception as exc:  # noqa: BLE001
+            log("contract log init failed:", repr(exc))
+        try:
+            self.provenance = ProvenanceStore(state_dir)
+        except Exception as exc:  # noqa: BLE001
+            log("provenance init failed:", repr(exc))
 
         self.persona: Dict[str, Any] = dict(DEFAULT_PERSONA)
         self.persona["born_at"] = self.persona["born_at"] or time.strftime("%Y-%m")
@@ -294,7 +306,8 @@ class LaapLifeform:
             self.vault_error = repr(exc)
             log("vault init failed:", repr(exc))
 
-    def _vault_store(self, content: str, mtype: str = "episode", importance: float = 0.6, tags=None):
+    def _vault_store(self, content: str, mtype: str = "episode", importance: float = 0.6,
+                     tags=None, source: str = "self_inferred"):
         if not self.vault or not content:
             return None
         try:
@@ -306,7 +319,13 @@ class LaapLifeform:
                 importance=clamp(importance),
                 tags=list(tags or []),
             )
-            return self.vault.store(entry)
+            stored = self.vault.store(entry)
+            try:
+                if getattr(self, "provenance", None) is not None:
+                    self.provenance.record(str(content), source, ref=f"vault:{value}")
+            except Exception as exc:  # noqa: BLE001
+                log("provenance record failed:", repr(exc))
+            return stored
         except Exception as exc:  # noqa: BLE001
             log("vault store failed:", repr(exc))
             return None
@@ -851,18 +870,66 @@ class LaapLifeform:
             "bond": self.bond.to_dict(),
         }
 
+    def _contract_from(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        return project_contract(
+            data,
+            body=self.body.summary() if getattr(self, "body", None) is not None else None,
+            kernels=self.kernels.snapshot() if getattr(self, "kernels", None) is not None else None,
+            provenance=(self.provenance.summary()
+                        if getattr(self, "provenance", None) is not None else None),
+            vault=self._vault_stats() if getattr(self, "vault", None) is not None else None,
+            values=(self.self_view.values_summary()
+                    if getattr(self, "self_view", None) is not None else None),
+        )
+
+    def _record_contract(self, data: Dict[str, Any], now: Optional[float] = None):
+        if getattr(self, "contract_log", None) is None:
+            return None
+        return self.contract_log.append(self._contract_from(data), kind="save", at=now)
+
+    def _contract_summary(self) -> Dict[str, Any]:
+        log_obj = getattr(self, "contract_log", None)
+        if log_obj is None:
+            return {}
+        return {"schema": "laap.state.v1", "digest": log_obj.last_digest,
+                "transitions": log_obj.seq}
+
+    def contract(self) -> Dict[str, Any]:
+        """Current six-segment contract, digest and ledger verification."""
+        data = self._persistable()
+        contract = self._contract_from(data)
+        verification: Dict[str, Any] = {"ok": False, "errors": ["contract log unavailable"]}
+        try:
+            if self.contract_log is not None:
+                verification = self.contract_log.verify()
+        except Exception as exc:  # noqa: BLE001
+            verification = {"ok": False, "errors": [repr(exc)]}
+        return {"ok": True, "schema": contract.get("schema"),
+                "digest": contract_digest(contract), "contract": contract,
+                "verify": verification}
+
+    def provenance_summary(self) -> Dict[str, Any]:
+        if getattr(self, "provenance", None) is None:
+            return {}
+        return self.provenance.summary()
+
     def _save(self, force: bool = False) -> None:
         now = time.time()
         if not force and now - self._last_save < 5.0:
             self._dirty = True
             return
         try:
-            payload = json.dumps(self._persistable(), ensure_ascii=False)
+            data = self._persistable()
+            payload = json.dumps(data, ensure_ascii=False)
             tmp = self.state_file.with_suffix(".tmp")
             tmp.write_text(payload, encoding="utf-8")
             os.replace(tmp, self.state_file)
             self._last_save = now
             self._dirty = False
+            try:
+                self._record_contract(data, now)
+            except Exception as exc:  # noqa: BLE001
+                log("contract transition failed:", repr(exc))
         except Exception as exc:  # noqa: BLE001
             log("save failed:", repr(exc))
 
@@ -1586,7 +1653,8 @@ class LaapLifeform:
             except Exception as exc:  # noqa: BLE001
                 log("episode encode failed:", repr(exc))
         if role == "user":
-            self._vault_store(f"用户说：{text[:800]}", "conversation", importance=0.45 + min(0.4, salience))
+            self._vault_store(f"用户说：{text[:800]}", "conversation",
+                              importance=0.45 + min(0.4, salience), source="user_said")
         try:
             self.cs.update_narrative(f"{'用户' if role == 'user' else '行动'}：{text[:80]}", significance=clamp(salience))
         except Exception:  # noqa: BLE001
@@ -1764,6 +1832,7 @@ class LaapLifeform:
         predicate: str = "",
         obj: str = "",
         steps: Optional[List[str]] = None,
+        source: str = "self_inferred",
     ) -> Dict[str, Any]:
         text = str(text or "").strip()
         if not text and not (subject and obj):
@@ -1818,11 +1887,13 @@ class LaapLifeform:
                 receipt = "记忆写入失败"
         try:
             if kind == "fact":
-                self._vault_store(f"事实：{subject} {predicate} {obj}".strip(), "semantic", importance=0.85)
+                self._vault_store(f"事实：{subject} {predicate} {obj}".strip(), "semantic",
+                                  importance=0.85, source=source)
             elif kind == "skill":
-                self._vault_store(f"技能：{text}：{' → '.join(steps or [])}", "procedural", importance=0.8)
+                self._vault_store(f"技能：{text}：{' → '.join(steps or [])}", "procedural",
+                                  importance=0.8, source=source)
             else:
-                self._vault_store(text, "episode", importance=0.7)
+                self._vault_store(text, "episode", importance=0.7, source=source)
         except Exception as exc:  # noqa: BLE001
             log("vault remember failed:", repr(exc))
         growth_gain = 0.0
@@ -2310,6 +2381,7 @@ class LaapLifeform:
             "kernel": self._kernel_view(),
             "kernels": self.kernels.snapshot() if getattr(self, "kernels", None) is not None else {},
             "bus": self.bus.summary() if getattr(self, "bus", None) is not None else {},
+            "contract": self._contract_summary(),
             "as_of": now_iso(),
         }
 
@@ -2341,6 +2413,10 @@ def dispatch(life: LaapLifeform, op: str, params: Dict[str, Any]) -> Any:
         return {"ok": True, "pong": True, "pid": os.getpid(), "as_of": now_iso()}
     if op == "state":
         return life.state()
+    if op == "contract":
+        return life.contract()
+    if op == "provenance":
+        return {"ok": True, "provenance": life.provenance_summary()}
     if op == "perceive":
         return life.perceive(
             params.get("text", ""),
@@ -2357,6 +2433,7 @@ def dispatch(life: LaapLifeform, op: str, params: Dict[str, Any]) -> Any:
             predicate=str(params.get("predicate") or ""),
             obj=str(params.get("object") or ""),
             steps=params.get("steps") if isinstance(params.get("steps"), list) else None,
+            source=str(params.get("source") or "self_inferred"),
         )
     if op == "reflect":
         return life.reflect(

@@ -203,7 +203,7 @@ const RECALL_TOOL = {
 const REMEMBER_TOOL = {
   name: 'laap_remember',
   description:
-    '把值得长期记住的东西写进记忆：用户偏好、重要事实、学到的方法。kind=fact 时可用 subject/predicate/object 三元组，kind=skill 时用 steps。',
+    '把值得长期记住的东西写进记忆：用户偏好、重要事实、学到的方法。kind=fact 时可用 subject/predicate/object 三元组，kind=skill 时用 steps。source 标明来源（用户说的 / 核验过的 / 自己推断的）。',
   parameters: {
     type: 'object',
     additionalProperties: false,
@@ -214,6 +214,11 @@ const REMEMBER_TOOL = {
       predicate: { type: 'string' },
       object: { type: 'string' },
       steps: { type: 'array', items: { type: 'string' } },
+      source: {
+        type: 'string',
+        enum: ['user_said', 'tool_verified', 'external_verified', 'self_inferred'],
+        description: '记忆来源：用户说的用 user_said；核验过用 tool_verified/external_verified；自己推断（默认）用 self_inferred',
+      },
     },
     required: ['text'],
   },
@@ -644,6 +649,7 @@ export function apply(ctx, config) {
         predicate: args?.predicate,
         object: args?.object,
         steps: Array.isArray(args?.steps) ? args.steps : undefined,
+        source: args?.source ?? 'self_inferred',
       })
       return String(result?.receipt ?? '已记住')
     },

@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="license">
   <img src="https://img.shields.io/badge/python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="python">
   <img src="https://img.shields.io/badge/node-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="node">
-  <img src="https://img.shields.io/badge/version-0.7.2-brightgreen?style=flat-square" alt="version">
+  <img src="https://img.shields.io/badge/version-0.8.0-brightgreen?style=flat-square" alt="version">
 </p>
 
 **DSH-LAAP 是一个 DeepSeek Harness（DSH）的 Cordis Host 插件**：它把 LAAP（Living Agent Application Protocol，活体智能体协议）的认知内核接进 DSH 的 agent 循环，让模型在会话之间拥有**连续的内在状态**——会饿、会在意、会承诺、会记得自己做过什么、也会承认自己不确定。
@@ -189,6 +189,28 @@ v0.7 把「我会不会、我准不准」变成行动门槛：
   `expired` 并重新竞争，不再把 140 小时前的旧意图一直挂在注入里。
 
 测试仍是 `sidecar/test_psi.py`；`laap-ab/render_state.py` 已同步注入文案。
+
+
+## 统一状态契约、记忆来源与迁移（v0.8.0）
+
+- **六段状态契约**：`sidecar/laap_contract.py` 把状态投影为
+  `identity / memory / world / goals / body / constraints`（`laap.state.v1`），
+  规范化 JSON 摘要；`sidecar/laap_contract.py` 还带可校验的事件账本
+  `state/transitions.jsonl`（hash chain）+ 最新 `state/contract.json`。
+  sidecar 新增 `contract`、`provenance` 两个 op，`state` 里带契约摘要。
+- **记忆来源**：`sidecar/laap_provenance.py` 只存内容 hash + 来源标签
+  （`user_said / tool_verified / external_verified / self_inferred`）和计数；
+  vault 写入自动记录，`laap_remember` 支持 `source` 参数。
+- **用户拥有导出/迁移**：`sidecar/laap_port.py` 支持离线导出 tar.gz 备份、
+  带 manifest 校验导入到新目录（拒绝非空目录需 `--force`，拒绝路径穿越）。
+
+```bash
+python sidecar/test_contract.py
+python sidecar/laap_port.py export --state-dir ~/.laap --out ~/laap-backup.tar.gz
+python sidecar/laap_port.py import --bundle ~/laap-backup.tar.gz --state-dir ~/.laap-restored
+```
+
+细节见 [`docs/STATE-CONTRACT.md`](docs/STATE-CONTRACT.md)。
 
 ## 8 内核与认知总线（v0.6.0）
 
