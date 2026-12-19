@@ -61,6 +61,7 @@ from laap_nervous_system import NervousSystem
 from laap_dynamics import DynamicsEngine, metacognitive_gate
 from laap_redact import redact_sensitive
 from laap_narrative import NarrativeEngine
+from laap_beliefs import BeliefStore
 
 LOG_PREFIX = "[laap-sidecar]"
 
@@ -194,6 +195,7 @@ class LaapLifeform:
         self.nervous_system = None
         self.dynamics = None
         self.narrative_engine = None
+        self.beliefs = None
         self.contract_log = None
         self.provenance = None
         try:
@@ -649,6 +651,10 @@ class LaapLifeform:
             self.narrative_engine = NarrativeEngine(self.state_dir / "narrative.json")
         except Exception as exc:  # noqa: BLE001
             log("narrative engine init failed:", repr(exc))
+        try:
+            self.beliefs = BeliefStore(self.state_dir / "beliefs.json")
+        except Exception as exc:  # noqa: BLE001
+            log("belief store init failed:", repr(exc))
         cultivation_since = 0.0
         try:
             cstate = json.loads(
@@ -778,6 +784,14 @@ class LaapLifeform:
                 bits.append(f"未完成承诺 {len(open_items)} 条")
             if pending:
                 bits.append(f"半起的意图：{pending}")
+            belief_conflicts = 0
+            try:
+                if getattr(self, "beliefs", None) is not None:
+                    belief_conflicts = int(self.beliefs.summary().get("conflict") or 0)
+                    if belief_conflicts:
+                        bits.append(f"未裁决信念冲突 {belief_conflicts} 条")
+            except Exception:  # noqa: BLE001
+                belief_conflicts = 0
             line = "；".join(bits)
             boot = {
                 "stream_origin": origin, "prior_frames": journal.count,
@@ -788,6 +802,7 @@ class LaapLifeform:
                 "continuity": str(self.continuity or "")[:12], "turns_before": prior_turns,
                 "model_id": self.model_id, "session_id": self.session_id,
                 "model_switched": model_switched, "chapter": chapter_line, "line": line,
+                "belief_conflicts": belief_conflicts,
             }
             self.boot_packet = boot
             self._frame("boot", "醒来：" + line, source="self", salience=0.6,
@@ -1413,6 +1428,10 @@ class LaapLifeform:
                     key: (state.get("narrative_engine") or {}).get(key)
                     for key in ("line", "chapters")
                 },
+                "beliefs": {
+                    key: (state.get("beliefs") or {}).get(key)
+                    for key in ("line", "active", "conflict")
+                },
                 "continuity": continuity,
                 "turns": state.get("turns"),
             },
@@ -1822,6 +1841,19 @@ class LaapLifeform:
         """G5：候选池——把「此刻可能重要的事」都摆出来，让它们竞争。"""
         now = now or time.time()
         cands: List[Dict[str, Any]] = []
+        try:
+            if getattr(self, "beliefs", None) is not None:
+                for item in (self.beliefs.summary().get("conflicts") or [])[:2]:
+                    cands.append({
+                        "id": f"belief_conflict:{item.get('id')}",
+                        "kind": "belief_conflict",
+                        "text": (f"信念冲突：{item.get('subject')} {item.get('predicate')} = "
+                                 f"{item.get('object')}（与其它来源不一致）"),
+                        "base": 0.8,
+                        "why": "未裁决信念冲突",
+                    })
+        except Exception:  # noqa: BLE001
+            pass
         try:
             snapshot = self.psi.snapshot()
             for need, value in (snapshot.get("urgencies") or {}).items():
@@ -2476,6 +2508,12 @@ class LaapLifeform:
                             "state": self.state()}
                 self.semantic.encode_fact(subject_s, predicate_s, object_s, confidence=0.85)
                 try:
+                    if getattr(self, "beliefs", None) is not None:
+                        self.beliefs.assert_fact(subject_s, predicate_s, object_s,
+                                                 source=source, confidence=0.85, note="remember")
+                except Exception as exc:  # noqa: BLE001
+                    log("belief assert failed:", repr(exc))
+                try:
                     self.episodic.encode_episode(
                         f"事实：{subject_s} {predicate_s} {object_s}",
                         emotional_valence=0.15,
@@ -3071,6 +3109,8 @@ class LaapLifeform:
                          if getattr(self, "dynamics", None) is not None else {}),
             "narrative_engine": (self.narrative_engine.summary()
                                  if getattr(self, "narrative_engine", None) is not None else {}),
+            "beliefs": (self.beliefs.summary()
+                        if getattr(self, "beliefs", None) is not None else {}),
             "kernel": self._kernel_view(),
             "kernels": self.kernels.snapshot() if getattr(self, "kernels", None) is not None else {},
             "bus": self.bus.summary() if getattr(self, "bus", None) is not None else {},
@@ -3204,6 +3244,38 @@ def dispatch(life: LaapLifeform, op: str, params: Dict[str, Any]) -> Any:
         if action in ("build", "force"):
             chapter = life._refresh_narrative(force=True)  # noqa: SLF001
         return {"ok": True, "chapter": chapter, "narrative_engine": engine.summary(),
+                "state": life.state()}
+    if op == "beliefs":
+        store = getattr(life, "beliefs", None)
+        if store is None:
+            return {"ok": False, "error": "belief store unavailable"}
+        action = str(params.get("action") or "summary")
+        result: Any = None
+        if action == "assert":
+            result = store.assert_fact(
+                params.get("subject"), params.get("predicate"), params.get("object"),
+                source=str(params.get("source") or "self_inferred"),
+                confidence=params.get("confidence"),
+                at=float(params["at"]) if params.get("at") is not None else None,
+                functional=params.get("functional") if isinstance(params.get("functional"), bool) else None,
+                note=str(params.get("note") or ""),
+            )
+        elif action == "retract":
+            result = store.retract(
+                belief_id=str(params.get("belief_id") or ""),
+                subject=str(params.get("subject") or ""),
+                predicate=str(params.get("predicate") or ""),
+                object_=str(params.get("object") or ""),
+                reason=str(params.get("reason") or ""),
+            )
+        elif action == "as_of":
+            result = store.as_of(float(params.get("ts") or 0.0))
+        elif action in ("list", "active"):
+            result = store.active(str(params.get("subject") or ""),
+                                  str(params.get("predicate") or ""))
+        elif action == "conflicts":
+            result = store.unresolved_conflicts()
+        return {"ok": True, "result": result, "beliefs": store.summary(),
                 "state": life.state()}
     if op == "self_packet":
         return life.self_packet()

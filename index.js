@@ -904,6 +904,13 @@ export function apply(ctx, config) {
         if (state.nervous_system?.line) lines.push(`我的神经系统：${String(state.nervous_system.line).slice(0, 200)}`)
         if (state.dynamics?.line) lines.push(`此刻的认知动力学：${String(state.dynamics.line).slice(0, 200)}`)
         if (state.narrative_engine?.line) lines.push(`我的自传章节：${String(state.narrative_engine.line).slice(0, 200)}`)
+        if (state.beliefs?.line) {
+          lines.push(`我的信念：${String(state.beliefs.line).slice(0, 160)}`)
+          if (Array.isArray(state.beliefs?.conflicts) && state.beliefs.conflicts.length) {
+            const c = state.beliefs.conflicts[0]
+            lines.push(`未裁决信念冲突：${c.subject} ${c.predicate} = ${c.object}（先核实再采信）`)
+          }
+        }
         // G5：显著性竞争的结果（为什么这一轮注意到这些）
         const ws = state.workspace ?? {}
         if (Array.isArray(ws.items) && ws.items.length) {

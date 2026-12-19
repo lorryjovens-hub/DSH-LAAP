@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="license">
   <img src="https://img.shields.io/badge/python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="python">
   <img src="https://img.shields.io/badge/node-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="node">
-  <img src="https://img.shields.io/badge/version-0.17.0-brightgreen?style=flat-square" alt="version">
+  <img src="https://img.shields.io/badge/version-0.18.0-brightgreen?style=flat-square" alt="version">
 </p>
 
 **DSH-LAAP 是一个 DeepSeek Harness（DSH）的 Cordis Host 插件**：它把 LAAP（Living Agent Application Protocol，活体智能体协议）的认知内核接进 DSH 的 agent 循环，让模型在会话之间拥有**连续的内在状态**——会饿、会在意、会承诺、会记得自己做过什么、也会承认自己不确定。
@@ -199,6 +199,25 @@ v0.7 把「我会不会、我准不准」变成行动门槛：
 
 
 
+
+
+## 信念修订、时间有效性与统一回归入口（v0.18.0）
+
+- `sidecar/laap_beliefs.py`（`laap.beliefs.v1`）：结构化信念 = 主语/谓词/宾语 +
+  来源权威（user_said > external_verified > tool_verified > self_inferred）+
+  置信度 + 证据数 + `valid_from/valid_until` + 状态（active/superseded/conflict/retracted）。
+  - 同宾语加强；功能谓词（名字/昵称/生日/位置等）新来源不弱于旧来源则旧信念
+    superseded 并保留时间区间；更弱来源只记为待裁决 conflict，不覆盖有效事实；
+  - 非功能谓词（喜欢等）允许多宾语共存；`retract` 保留历史；`as_of(ts)` 可回溯。
+  - `remember(kind=fact)` 自动写入信念；`state.beliefs`、`self_packet`、prompt
+    「我的信念/未裁决信念冲突」、boot 冲突计数；冲突进入动态系统候选；
+    `beliefs` op（summary/list/assert/retract/as_of/conflicts）。
+- `scripts/check_all.py`：统一回归入口（全部 `sidecar/test_*.py` + `node --check`）。
+- 测试：`test_beliefs.py`；文档 [`docs/BELIEFS.md`](docs/BELIEFS.md)。
+
+```bash
+python scripts/check_all.py
+```
 
 ## 自我叙事章节、元认知门与旧密钥清洗（v0.17.0）
 

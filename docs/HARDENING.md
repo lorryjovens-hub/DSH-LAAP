@@ -34,5 +34,5 @@ python scripts/scrub_secrets.py --state-dir ~/.laap --apply
   完整状态（含加密 Vault），请妥善保管。
 - 备份/恢复使用 `sidecar/laap_port.py`（manifest SHA-256、路径安全、非空保护）；
   迁移前停 sidecar 或接受移动快照风险。
-- 统一回归入口尚未脚本化（当前逐文件运行 `sidecar/test_*.py` 与
+- 统一回归入口：`python scripts/check_all.py`（全部 sidecar 测试 +
   `node --check index.js`）；性能/帧增长与长程压缩仍需下一轮评估。
