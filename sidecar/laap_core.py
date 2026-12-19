@@ -64,6 +64,7 @@ MOOD_WORDS: Dict[str, str] = {
     "contemplative": "沉静地想着",
     "concerned": "有点挂心",
     "anxious": "不太确定，绷着",
+    "restless": "绷着，想把它扳回来",
     "neutral": "平稳",
 }
 
@@ -167,6 +168,10 @@ class CoreDynamics:
         v = self.valence()
         a = self.arousal()
         urg = self.urgencies()
+        dominant = self.dominant()
+        # 主导缺口很大时，不能被其它需求的高满足平均掉
+        if urg.get(dominant, 0.0) >= 0.65 and a >= 0.55:
+            return "restless"
         if urg.get("certainty", 0) > 0.65 and a > 0.55:
             return "anxious"
         if v > 0.18 and a < 0.55:
@@ -245,7 +250,7 @@ class SetpointPsiEngine:
     """
 
     NEED_NAMES: List[str] = list(NEEDS)
-    EMOTIONS = ["neutral", "curious", "concerned", "joyful", "contemplative", "anxious"]
+    EMOTIONS = ["neutral", "curious", "concerned", "joyful", "contemplative", "anxious", "restless"]
     ATTENTION_MODES = ["idle", "user", "task", "reflect", "explore"]
 
     class _State:

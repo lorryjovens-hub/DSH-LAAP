@@ -58,6 +58,28 @@ def now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S%z")
 
 
+def parse_due(value: Any) -> float:
+    """Accept an epoch-second number or an ISO timestamp; return 0.0 when absent."""
+    if value is None or value == "":
+        return 0.0
+    if type(value) in (int, float):
+        return max(0.0, float(value))
+    text = str(value).strip()
+    try:
+        return max(0.0, float(text))
+    except ValueError:
+        pass
+    try:
+        from datetime import datetime
+
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.astimezone()
+        return max(0.0, parsed.timestamp())
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
 # ────────────────────────────────────────────────────────────────────────────
 # Engine imports (deferred so --help and early errors stay readable)
 # ────────────────────────────────────────────────────────────────────────────
@@ -114,6 +136,7 @@ MOOD_WORDS = {
     "contemplative": "沉静地想着",
     "concerned": "有点挂心",
     "anxious": "不太确定，绷着",
+    "restless": "绷着，想把它扳回来",
     "neutral": "平稳",
 }
 
@@ -2066,13 +2089,14 @@ class LaapLifeform:
         self._save(force=True)
         return {"ok": True, "advanced_hours": hours, "state": self.state()}
 
-    def commit(self, drive: str = "", summary: str = "", intention: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def commit(self, drive: str = "", summary: str = "",
+               intention: Optional[Dict[str, Any]] = None, due: float = 0.0) -> Dict[str, Any]:
         intention = intention or self.drive.pending or {}
         if drive and not intention:
             intention = {"drive": drive, "need": drive, "why": "", "action": ""}
         if not intention:
             return {"ok": False, "receipt": "此刻没有想做的事，不用硬承诺", "state": self.state()}
-        result = self.drive.commit(intention, summary=summary)
+        result = self.drive.commit(intention, summary=summary, due=due)
         self._save(force=True)
         commitment = result.get("commitment") or {}
         if getattr(self, "kernel_shadow", None) is not None and commitment.get("id"):
@@ -2376,6 +2400,7 @@ def dispatch(life: LaapLifeform, op: str, params: Dict[str, Any]) -> Any:
             drive=str(params.get("drive") or ""),
             summary=str(params.get("summary") or ""),
             intention=params.get("intention") if isinstance(params.get("intention"), dict) else None,
+            due=parse_due(params.get("due")),
         )
     if op == "close":
         return life.close_commitment(

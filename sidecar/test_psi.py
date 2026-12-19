@@ -31,7 +31,7 @@ def test_core_deprivation_and_edge():
     snap = core.snapshot()
     assert set(snap["needs"]) == set(NEEDS)
     assert snap["emotion"] in {
-        "joyful", "curious", "anxious", "contemplative", "concerned", "neutral",
+        "joyful", "curious", "anxious", "contemplative", "concerned", "neutral", "restless",
     }, snap["emotion"]
     # 边际递减：越接近 1，同样的满足越不管用
     low = CoreDynamics(needs={"competence": .2}, last_update=now)
@@ -44,7 +44,9 @@ def test_core_deprivation_and_edge():
     engine = SetpointPsiEngine({"needs": {k: .5 for k in NEEDS}, "last_update": time.time()})
     engine._update_needs("帮我实现一下")
     assert engine._state.needs_map["competence"] >= .5
-    assert engine._state.emotion in {"joyful", "curious", "anxious", "contemplative", "concerned", "neutral"}
+    assert engine._state.emotion in {
+        "joyful", "curious", "anxious", "contemplative", "concerned", "neutral", "restless",
+    }
 
 
 def test_keywords_are_weak_and_not_autonomy():
@@ -73,12 +75,51 @@ def test_drive_commit_close_satisfies_autonomy():
     assert winner is not None and winner.drive == "freedom", winner
     drive.tick(now)
     assert drive.pending and drive.pending["drive"] == "freedom", drive.pending
+    before_commit = core.needs["autonomy"]
     committed = drive.commit(drive.pending, "自己选定的一个小任务")
     cid = committed["commitment"]["id"]
+    assert core.needs["autonomy"] > before_commit, (
+        before_commit, core.needs["autonomy"],
+    )
     before = core.needs["autonomy"]
     result = drive.close(cid, outcome="done", note="独立核验通过")
     assert result["need_gain"] > 0, result
     assert core.needs["autonomy"] > before, (before, core.needs["autonomy"])
+
+
+def test_pending_expiry_and_commit_due():
+    now = time.time()
+    core = CoreDynamics(
+        needs={"autonomy": .05, "competence": 1.0, "certainty": 1.0,
+               "growth": 1.0, "relatedness": 1.0},
+        last_update=now,
+    )
+    drive = DriveEngine(core)
+    drive.tick(now)
+    assert drive.pending and drive.pending["drive"] == "freedom", drive.pending
+    old_id = drive.pending["id"]
+    later = now + 25 * 3600.0
+    drive.tick(later)
+    assert any(item.get("kind") == "expired" for item in drive.history), drive.history[-3:]
+    assert drive.pending is not None and drive.pending["created_at"] > now
+    assert drive.pending["id"] != old_id or drive.pending["created_at"] > now
+    due = later + 3600.0
+    result = drive.commit(drive.pending, "带到期时间的小任务", due=due)
+    assert result["commitment"]["due"] == due, result["commitment"]
+    assert result["commitment"]["status"] == "open"
+
+
+def test_emotion_appraisal_restless():
+    now = time.time()
+    core = CoreDynamics(
+        needs={"autonomy": .05, "competence": 1.0, "certainty": 1.0,
+               "growth": 1.0, "relatedness": 1.0},
+        last_update=now,
+    )
+    assert core.urgency("autonomy") >= .65, core.urgencies()
+    assert core.arousal() >= .55, core.arousal()
+    # 四维饱和不能把主导缺口平均成 neutral
+    assert core.emotion() == "restless", (core.valence(), core.arousal(), core.emotion())
 
 
 def test_outcome_attribution_by_basis():
@@ -122,6 +163,8 @@ def main():
         test_core_deprivation_and_edge,
         test_keywords_are_weak_and_not_autonomy,
         test_drive_commit_close_satisfies_autonomy,
+        test_pending_expiry_and_commit_due,
+        test_emotion_appraisal_restless,
         test_outcome_attribution_by_basis,
         test_setpoint_values_sane,
     ):

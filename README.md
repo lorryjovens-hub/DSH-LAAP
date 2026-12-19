@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="license">
   <img src="https://img.shields.io/badge/python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="python">
   <img src="https://img.shields.io/badge/node-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="node">
-  <img src="https://img.shields.io/badge/version-0.7.1-brightgreen?style=flat-square" alt="version">
+  <img src="https://img.shields.io/badge/version-0.7.2-brightgreen?style=flat-square" alt="version">
 </p>
 
 **DSH-LAAP 是一个 DeepSeek Harness（DSH）的 Cordis Host 插件**：它把 LAAP（Living Agent Application Protocol，活体智能体协议）的认知内核接进 DSH 的 agent 循环，让模型在会话之间拥有**连续的内在状态**——会饿、会在意、会承诺、会记得自己做过什么、也会承认自己不确定。
@@ -177,6 +177,18 @@ v0.7 把「我会不会、我准不准」变成行动门槛：
 
 测试：`sidecar/test_psi.py`（剥夺/边际递减/归因/承诺满足/关键词不再刷 autonomy）、
 `sidecar/test_eval.py`、`sidecar/test_predict.py`。
+
+## PSI 情绪与自主闭环（v0.7.2）
+
+- **情绪不再被平均掉**：主导需求缺口 ≥0.65 且唤醒 ≥0.55 时情绪为 `restless`
+  （「绷着，想把它扳回来」），不再出现四维饱和把 autonomy 的饥饿平均成 neutral。
+- **自主有可走通的闭环**：freedom 意图被自己接下（commit）时给很小的 autonomy
+  满足；完整满足仍要等承诺关闭。承诺支持可选 `due`（ISO 时间或 epoch 秒），
+  注入与工具输出会显示「到期/已过期」。
+- **过时意图会过期**：pending 意图超过 24 小时没人接下，会在 history 里记为
+  `expired` 并重新竞争，不再把 140 小时前的旧意图一直挂在注入里。
+
+测试仍是 `sidecar/test_psi.py`；`laap-ab/render_state.py` 已同步注入文案。
 
 ## 8 内核与认知总线（v0.6.0）
 

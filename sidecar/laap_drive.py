@@ -58,6 +58,7 @@ DRIVES: Dict[str, Dict[str, Any]] = {
 SURFACE_THRESHOLD = 0.55  # urgency 超过它才值得开口
 GLOBAL_MIN_GAP_S = 1800.0  # 两次「冒出来」之间至少 30 分钟
 MAX_COMMITMENTS = 50
+MAX_PENDING_AGE_H = 24.0  # 没人接下的意图过期，重新竞争，避免旧意图挂死
 
 
 def _short_id(prefix: str, *parts: Any) -> str:
@@ -186,6 +187,12 @@ class DriveEngine:
     def tick(self, now: Optional[float] = None) -> Optional[Intention]:
         """一次驱动滴答：先让核态随时间演化，再竞争出唯一意图。"""
         now = now or time.time()
+        if self.pending:
+            created = float(self.pending.get("created_at") or 0.0)
+            if created and now - created > MAX_PENDING_AGE_H * 3600.0:
+                self.history.append({**self.pending, "kind": "expired"})
+                self.history = self.history[-60:]
+                self.pending = None
         self.core.advance(now)
         candidates = self.candidates(now)
         winner = self.compete(candidates, now)
@@ -199,7 +206,8 @@ class DriveEngine:
         return winner
 
     # ── 承诺 ─────────────────────────────────────────────────────────
-    def commit(self, intention: Dict[str, Any], summary: str = "") -> Dict[str, Any]:
+    def commit(self, intention: Dict[str, Any], summary: str = "",
+               due: float = 0.0) -> Dict[str, Any]:
         now = time.time()
         existing = next(
             (
@@ -224,8 +232,14 @@ class DriveEngine:
             "status": "open",
             "created_at": now,
             "closed_at": 0.0,
+            "due": float(due or 0.0),
             "note": "",
         }
+        if record["drive"] == "freedom":
+            # 自己选定并接下一个承诺，本身就是一次很小的自主行使；
+            # 完整的满足仍然要等它被做完并关闭。
+            gain = self.core.satisfy("autonomy", 0.03, quality=0.6)
+            record["need_gain"] = round(gain, 4)
         self.commitments.append(record)
         self.commitments = self.commitments[-MAX_COMMITMENTS:]
         self.pending = None

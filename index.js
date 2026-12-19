@@ -63,6 +63,15 @@ function formatNeeds(needs) {
     .join('、')
 }
 
+function formatCommitment(c) {
+  const base = c.summary || c.action || ''
+  const due = Number(c.due || 0)
+  if (!due) return base
+  const d = new Date(due * 1000)
+  const stamp = `${d.getMonth() + 1}-${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+  return `${base}（${due * 1000 < Date.now() ? '已过期 ' : '到期 '}${stamp}）`
+}
+
 function formatState(state) {
   if (!state || state.ok === false) return `LAAP 状态不可用：${state?.error ?? '未知错误'}`
   const lines = []
@@ -127,7 +136,7 @@ function formatState(state) {
   const open = Array.isArray(drive.open_commitments) ? drive.open_commitments : []
   if (open.length) {
     lines.push(
-      `还没兑现的承诺：${open.slice(0, 3).map((c) => `${c.summary || c.action}（${c.id}）`).join('；')}`,
+      `还没兑现的承诺：${open.slice(0, 3).map((c) => `${formatCommitment(c)}（${c.id}）`).join('；')}`,
     )
   }
   const selfView = state.self_view ?? {}
@@ -264,7 +273,7 @@ function formatIntention(result) {
   if (open.length) {
     lines.push('未兑现的承诺：')
     for (const item of open.slice(0, 5)) {
-      lines.push(`- ${item.summary || item.action}（${item.id}，${item.drive}）`)
+      lines.push(`- ${formatCommitment(item)}（${item.id}，${item.drive}）`)
     }
   }
   const drives = result.drive?.drives ?? {}
@@ -305,6 +314,7 @@ const INTENT_TOOL = {
         description: '操作类型，默认 peek',
       },
       summary: { type: 'string', description: 'commit 时：这件事具体是什么' },
+      due: { type: 'string', description: 'commit 时可选：到期时间，ISO 时间（如 2026-12-15T10:00）或 epoch 秒' },
       id: { type: 'string', description: 'close 时：承诺 id' },
       outcome: { type: 'string', enum: ['done', 'abandoned'], description: 'close 时：完成了还是放弃了' },
       note: { type: 'string', description: 'close 时：一句解释' },
@@ -674,6 +684,7 @@ export function apply(ctx, config) {
         const result = await client.request('commit', {
           drive: args?.domain ? String(args.domain) : '',
           summary: String(args?.summary ?? ''),
+          due: args?.due ?? '',
         })
         cache.state = result?.state
         cache.at = Date.now()
@@ -825,7 +836,7 @@ export function apply(ctx, config) {
         }
         const openCommitments = Array.isArray(state.drive?.open_commitments) ? state.drive.open_commitments : []
         if (openCommitments.length) {
-          lines.push(`我说过还没做的：${openCommitments.slice(0, 2).map((c) => c.summary || c.action).join('；')}`)
+          lines.push(`我说过还没做的：${openCommitments.slice(0, 2).map(formatCommitment).join('；')}`)
         }
         if (state.self_view?.headline) lines.push(`我眼里的自己：${state.self_view.headline}`)
         if (Array.isArray(state.self_view?.boundaries) && state.self_view.boundaries.length) {
