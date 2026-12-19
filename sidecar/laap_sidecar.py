@@ -61,8 +61,9 @@ from laap_nervous_system import NervousSystem
 from laap_dynamics import DynamicsEngine, metacognitive_gate
 from laap_redact import redact_sensitive
 from laap_narrative import NarrativeEngine
-from laap_beliefs import BeliefStore
+from laap_beliefs import BeliefStore, extract_owner_facts
 from laap_agency import AgencyEngine
+from laap_persona import PersonaEngine
 
 LOG_PREFIX = "[laap-sidecar]"
 
@@ -197,6 +198,8 @@ class LaapLifeform:
         self.dynamics = None
         self.narrative_engine = None
         self.beliefs = None
+        self.persona_engine = None
+        self.last_user_at = 0.0
         self.agency = None
         self.contract_log = None
         self.provenance = None
@@ -287,6 +290,10 @@ class LaapLifeform:
             self._last_seen = float((self.persisted or {}).get("last_seen") or 0.0)
         except Exception:  # noqa: BLE001
             self._last_seen = 0.0
+        try:
+            self.last_user_at = float((self.persisted or {}).get("last_user_at") or 0.0)
+        except Exception:  # noqa: BLE001
+            self.last_user_at = 0.0
         # 生命线：跨进程的「我还活着」账本（醒来次数、离开时长、下次想醒的间隔）
         try:
             self._lifeline: Dict[str, Any] = dict((self.persisted or {}).get("lifeline") or {})
@@ -761,6 +768,10 @@ class LaapLifeform:
             self.agency = AgencyEngine(self.state_dir / "agency.json")
         except Exception as exc:  # noqa: BLE001
             log("agency engine init failed:", repr(exc))
+        try:
+            self.persona_engine = PersonaEngine(self.state_dir / "persona.json")
+        except Exception as exc:  # noqa: BLE001
+            log("persona engine init failed:", repr(exc))
         cultivation_since = 0.0
         try:
             cstate = json.loads(
@@ -808,6 +819,7 @@ class LaapLifeform:
             )
         except Exception as exc:  # noqa: BLE001
             log("relationship kernel init failed:", repr(exc))
+        self._refresh_persona()
         try:
             self.stream = ConsciousStreamJournal(self.state_dir)
         except Exception as exc:  # noqa: BLE001
@@ -955,6 +967,113 @@ class LaapLifeform:
         except Exception as exc:  # noqa: BLE001
             log("narrative refresh failed:", repr(exc))
             return None
+
+    def _persona_life_facts(self) -> List[str]:
+        facts: List[str] = []
+        try:
+            persona = self.persona or {}
+            if persona.get("name"):
+                bits = [str(persona.get("name"))]
+                if persona.get("archetype"):
+                    bits.append(str(persona.get("archetype")))
+                if persona.get("origin"):
+                    bits.append("来自 " + str(persona.get("origin")))
+                if persona.get("born_at"):
+                    bits.append(str(persona.get("born_at")) + " 诞生")
+                facts.append("，".join(bits))
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            rel = getattr(self, "relationship_kernel", None)
+            if rel is not None and rel.line():
+                facts.append("关系：" + rel.line())
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            cult = getattr(self, "cultivation", None)
+            if cult is not None:
+                life = str(cult.life_line() or "")
+                if life:
+                    facts.append(life)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            sv = getattr(self, "self_view", None)
+            if sv is not None:
+                headline = str(sv.headline() or "")
+                if headline:
+                    facts.append("自我评估：" + headline[:140])
+        except Exception:  # noqa: BLE001
+            pass
+        return facts[:6]
+
+    def _refresh_persona(self, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        engine = getattr(self, "persona_engine", None)
+        if engine is None:
+            return None
+        try:
+            contract = (self.identity_kernel.contract
+                        if getattr(self, "identity_kernel", None) is not None else {})
+            voice = (self.identity_kernel.voice_line()
+                     if getattr(self, "identity_kernel", None) is not None else "")
+            relation = (self.relationship_kernel.line()
+                        if getattr(self, "relationship_kernel", None) is not None else "")
+            story = ""
+            try:
+                if getattr(self, "narrative_engine", None) is not None:
+                    story = self.narrative_engine.current_line()
+                if not story and getattr(self, "self_view", None) is not None:
+                    story = str(getattr(self.self_view, "story_digest", "") or "")
+            except Exception:  # noqa: BLE001
+                story = ""
+            return engine.ensure(
+                persona=self.persona, identity_contract=contract, voice_line=voice,
+                relationship_line=relation, life_facts=self._persona_life_facts(),
+                self_story=story, now=now,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log("persona refresh failed:", repr(exc))
+            return None
+
+    def _extract_owner_facts(self, text: str) -> List[Dict[str, Any]]:
+        store = getattr(self, "beliefs", None)
+        if store is None:
+            return []
+        stored: List[Dict[str, Any]] = []
+        try:
+            for fact in extract_owner_facts(text):
+                result = store.assert_fact(
+                    "用户", fact["predicate"], fact["object"], source="user_said",
+                    confidence=0.85, functional=fact.get("functional"),
+                    note=str(fact.get("note") or "auto-extracted"),
+                )
+                stored.append({"predicate": fact["predicate"], "object": fact["object"],
+                               "action": result.get("action")})
+            if stored:
+                self._frame(
+                    "belief.update",
+                    "我记住了关于你的：" + "；".join(
+                        f"{item['predicate']}：{item['object']}" for item in stored),
+                    source="user", salience=0.55,
+                )
+        except Exception as exc:  # noqa: BLE001
+            log("owner fact extraction failed:", repr(exc))
+        return stored
+
+    def _temporal_view(self) -> Dict[str, Any]:
+        now = time.time()
+        last = float(getattr(self, "last_user_at", 0.0) or 0.0)
+        gap = max(0.0, now - last) if last > 0 else None
+        weekday = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][
+            time.localtime(now).tm_wday]
+        line = f"当前时间 {time.strftime('%Y-%m-%d %H:%M', time.localtime(now))}（{weekday}）"
+        if gap is not None:
+            line += f"；用户上一次说话约 {max(1, int(gap // 60))} 分钟前"
+        line += "；天数和时间以上面为准，别自己编"
+        return {"now": round(now, 3), "iso": now_iso(), "weekday": weekday,
+                "last_user_at": round(last, 3),
+                "since_last_user_s": round(gap, 1) if gap is not None else None,
+                "line": line}
 
     def _record_provenance(self, content: str, source: str = "self_inferred",
                            ref: str = "") -> None:
@@ -1413,6 +1532,7 @@ class LaapLifeform:
             "world": self.world.to_dict(),
             "bond": self.bond.to_dict(),
             "relationship_since": float(getattr(self, "relationship_since", 0.0) or 0.0),
+            "last_user_at": float(getattr(self, "last_user_at", 0.0) or 0.0),
         }
 
     def _contract_from(self, data: Dict[str, Any]) -> Dict[str, Any]:
@@ -1472,6 +1592,15 @@ class LaapLifeform:
             lines.append("身份核对告警：" + "；".join(str(x) for x in identity["mismatch"]))
         if relation_summary.get("line"):
             lines.append("我和你的关系：" + str(relation_summary.get("line"))[:140])
+        try:
+            if getattr(self, "persona_engine", None) is not None:
+                for p_line in (self.persona_engine.summary().get("prompt_lines") or [])[:4]:
+                    lines.append(str(p_line)[:200])
+        except Exception:  # noqa: BLE001
+            pass
+        temporal_line = self._temporal_view().get("line")
+        if temporal_line:
+            lines.append("【现在】" + str(temporal_line))
         agency_line = ""
         try:
             if getattr(self, "agency", None) is not None:
@@ -1550,6 +1679,10 @@ class LaapLifeform:
                 "agency": {
                     key: (state.get("agency") or {}).get(key)
                     for key in ("line", "goals", "counts")
+                },
+                "persona": {
+                    key: (state.get("persona_engine") or {}).get(key)
+                    for key in ("name", "line", "lived_facts", "self_story")
                 },
                 "continuity": continuity,
                 "turns": state.get("turns"),
@@ -2398,6 +2531,8 @@ class LaapLifeform:
             except Exception as exc:  # noqa: BLE001
                 log("episode encode failed:", repr(exc))
         if role == "user":
+            self.last_user_at = time.time()
+            self._extract_owner_facts(text)
             self._vault_store(f"用户说：{text[:800]}", "conversation",
                               importance=0.45 + min(0.4, salience), source="user_said")
             self._field_observe(text, salience=salience, valence=valence)
@@ -2823,6 +2958,7 @@ class LaapLifeform:
         self._ns_chain("reflect", detail=(output or "")[:80],
                        payload={"success": bool(success)})
         self._refresh_narrative()
+        self._refresh_persona()
         self._agency_tick()
         return {
             "ok": True,
@@ -3274,6 +3410,9 @@ class LaapLifeform:
                         if getattr(self, "beliefs", None) is not None else {}),
             "agency": (self.agency.summary()
                        if getattr(self, "agency", None) is not None else {}),
+            "persona_engine": (self.persona_engine.summary()
+                               if getattr(self, "persona_engine", None) is not None else {}),
+            "temporal": self._temporal_view(),
             "kernel": self._kernel_view(),
             "kernels": self.kernels.snapshot() if getattr(self, "kernels", None) is not None else {},
             "bus": self.bus.summary() if getattr(self, "bus", None) is not None else {},
@@ -3439,6 +3578,29 @@ def dispatch(life: LaapLifeform, op: str, params: Dict[str, Any]) -> Any:
         elif action == "conflicts":
             result = store.unresolved_conflicts()
         return {"ok": True, "result": result, "beliefs": store.summary(),
+                "state": life.state()}
+    if op == "persona":
+        engine = getattr(life, "persona_engine", None)
+        if engine is None:
+            return {"ok": False, "error": "persona engine unavailable"}
+        action = str(params.get("action") or "summary")
+        result: Any = None
+        if action == "refresh":
+            result = life._refresh_persona()  # noqa: SLF001
+        elif action == "update":
+            patch = params.get("character") if isinstance(params.get("character"), dict) else {
+                key: params.get(key) for key in
+                ("role", "bio", "likes", "dislikes", "traits", "speech_habits",
+                 "quirks", "address_user", "interests") if key in params}
+            result = engine.update_character(patch)
+            life._refresh_persona()
+        elif action == "rollback":
+            result = engine.rollback(str(params.get("snapshot") or ""))
+            if result.get("ok"):
+                life._refresh_persona()
+        elif action == "export":
+            result = {"path": engine.export_markdown()}
+        return {"ok": True, "result": result, "persona_engine": engine.summary(),
                 "state": life.state()}
     if op == "agency":
         engine = getattr(life, "agency", None)

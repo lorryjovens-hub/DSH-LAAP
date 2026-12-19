@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -38,6 +39,46 @@ def _norm(value: Any) -> str:
 
 def _key(subject: str, predicate: str) -> str:
     return f"{subject.casefold()}::{predicate.casefold()}"
+
+
+OWNER_PATTERNS = [
+    (re.compile(r"我(?:的名字)?叫\s*([^\s，。,.!?！？；;]{1,16})"), "名字", True),
+    (re.compile(r"我的名字是\s*([^\s，。,.!?！？；;]{1,16})"), "名字", True),
+    (re.compile(r"我的生日是\s*([^\s，。,.!?！？；;]{1,20})"), "生日", True),
+    (re.compile(r"我住在\s*([^\s，。,.!?！？；;]{1,20})"), "住在", True),
+    (re.compile(r"我(?:不喜欢|讨厌)\s*([^\s，。,.!?！？；;]{1,24})"), "讨厌", False),
+    (re.compile(r"我喜欢\s*([^\s，。,.!?！？；;]{1,24})"), "喜欢", False),
+    (re.compile(r"我爱(?:吃|看|玩|听|喝|用)?\s*([^\s，。,.!?！？；;]{1,24})"), "喜欢", False),
+    (re.compile(r"我(?:在|目前)(?:做|学|研究)\s*([^\s，。,.!?！？；;]{1,24})"), "在做", False),
+]
+OWNER_STOP_OBJECTS = {"什么", "哪个", "哪里", "谁", "怎么", "你", "他", "她", "它",
+                      "这个", "那个", "一下", "什么呀"}
+
+
+def extract_owner_facts(text: Any) -> List[Dict[str, Any]]:
+    """Conservative rule-based extraction of explicit owner facts from a message.
+
+    Only short declarative patterns (name/birthday/location/likes/dislikes/
+    current activity); questions and uncertain musings are skipped. These are
+    stored as user_said beliefs with a note, never as assistant inferences.
+    """
+    raw = " ".join(str(text or "").split())
+    if not raw or "?" in raw or "？" in raw or len(raw) > 200:
+        return []
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    for pattern, predicate, functional in OWNER_PATTERNS:
+        for match in pattern.finditer(raw):
+            obj = str(match.group(1) or "").strip("，。,.!?！？；; ")
+            if not obj or len(obj) < 1 or obj in OWNER_STOP_OBJECTS:
+                continue
+            key = (predicate, obj)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({"predicate": predicate, "object": obj,
+                        "functional": functional, "note": "auto-extracted from user message"})
+    return out[:6]
 
 
 class BeliefStore:
@@ -210,9 +251,13 @@ class BeliefStore:
                            "conflicts": b.get("conflicts")} for b in conflicts[:5]]
         line = (f"信念：{counts.get('active', 0)} 条有效，"
                 f"{counts.get('superseded', 0)} 条被更新，{len(conflicts)} 条待裁决冲突")
+        owner_facts = [f"{b.get('predicate')}：{b.get('object')}"
+                       for b in self.beliefs
+                       if b.get("status") == "active" and b.get("subject") == "用户"][:6]
         return {
             "available": True, "schema": SCHEMA, "total": len(self.beliefs),
             "counts": counts, "active": counts.get("active", 0),
             "conflict": len(conflicts), "conflicts": conflict_brief,
             "line": line, "error": self.error,
+            "owner_facts": owner_facts,
         }

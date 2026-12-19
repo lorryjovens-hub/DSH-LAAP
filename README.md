@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="license">
   <img src="https://img.shields.io/badge/python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="python">
   <img src="https://img.shields.io/badge/node-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="node">
-  <img src="https://img.shields.io/badge/version-0.21.0-brightgreen?style=flat-square" alt="version">
+  <img src="https://img.shields.io/badge/version-0.22.0-brightgreen?style=flat-square" alt="version">
 </p>
 
 **DSH-LAAP 是一个 DeepSeek Harness（DSH）的 Cordis Host 插件**：它把 LAAP（Living Agent Application Protocol，活体智能体协议）的认知内核接进 DSH 的 agent 循环，让模型在会话之间拥有**连续的内在状态**——会饿、会在意、会承诺、会记得自己做过什么、也会承认自己不确定。
@@ -203,6 +203,26 @@ v0.7 把「我会不会、我准不准」变成行动门槛：
 
 
 
+
+
+## 人设层 v1、时间锚与主人事实（v0.22.0）
+
+- `sidecar/laap_persona.py`（`laap.persona.v1`）：人格卡（固定性格/价值观/边界/声音、
+  关系；**不自动编造口味**）+ 可验证生活事实（身份/关系/成长/自我评估）+ 自述
+  （来自叙事/自我模型）+ 快照历史与回滚；`persona` op（summary/refresh/update/
+  rollback/export），导出 `persona.md`；prompt/self_packet/state 注入。
+- 时间锚：记录 `last_user_at`，`state.temporal` 与 prompt 注入当前时间/距上次用户
+  说话分钟数，明确“别自己编天数”；持久化跨重启。
+- 主人事实自动抽取：保守规则从明确陈述句抽取名字/生日/住址/喜欢/讨厌/在做什么，
+  以 `user_said` 写入信念层（冲突、更新、时间、撤回都沿用），进入 `owner_facts`
+  与 `belief.update` 流帧。
+- 文档 [`docs/PERSONA.md`](docs/PERSONA.md)；测试 `test_persona.py`。
+
+### 线上激活（v0.22.0）
+旧 sidecar 不会自动加载新代码；请先备份 `~/.laap`，停旧 sidecar 后下一次 DSH
+调用会按插件逻辑自动拉起新进程，确认生成 `identity_kernel.json`、`stream/`、
+`memory_field.json`、`persona.json` 等，且关系天数为真实相识天数。不要在后台上
+直接编辑状态文件。
 
 ## 自主目标证据分级与提案更新（v0.21.0）
 
