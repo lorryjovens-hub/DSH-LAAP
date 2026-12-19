@@ -58,6 +58,8 @@ from laap_identity_kernel import IdentityKernel
 from laap_voice import VoiceStore, check_style
 from laap_body_v2 import BodySchemaV2
 from laap_nervous_system import NervousSystem
+from laap_dynamics import DynamicsEngine
+from laap_redact import redact_sensitive
 
 LOG_PREFIX = "[laap-sidecar]"
 
@@ -189,6 +191,7 @@ class LaapLifeform:
         self.relationship_kernel = None
         self.body_v2 = None
         self.nervous_system = None
+        self.dynamics = None
         self.contract_log = None
         self.provenance = None
         try:
@@ -335,6 +338,7 @@ class LaapLifeform:
             return None
         try:
             value = mtype if mtype in self._vault_types else "episode"
+            content = redact_sensitive(content)
             entry = self._MemoryEntry(
                 entity_id="user",
                 type=value,
@@ -538,7 +542,7 @@ class LaapLifeform:
                 "emotion": self._emotion(),
             }
             return journal.append(
-                kind, content, affect=affect, needs=self._needs(),
+                kind, redact_sensitive(content)[:600], affect=affect, needs=self._needs(),
                 attention=self._attention(), self_presence=self._self_presence(),
                 salience=salience, source=source, model_id=self.model_id,
                 session_id=self.session_id, meta=meta or {},
@@ -569,6 +573,49 @@ class LaapLifeform:
             log("nervous reflex failed:", name, repr(exc))
             return None
 
+    def _run_dynamics(self, text: str, role: str, valence: float,
+                      salience: float) -> Optional[Dict[str, Any]]:
+        """Run one global-workspace/attention cycle and feed top memories to WM."""
+        engine = getattr(self, "dynamics", None)
+        if engine is None:
+            return None
+        try:
+            deficits = self._need_deficits()
+            memory_items: List[Dict[str, Any]] = []
+            field_obj = getattr(self, "memory_field", None)
+            if field_obj is not None and role == "user" and text:
+                memory_out = field_obj.activate(text, need_weights=deficits, limit=5)
+                memory_items = memory_out.get("results") or []
+            body_summary = (self.body_v2.summary()
+                            if getattr(self, "body_v2", None) is not None else {})
+            try:
+                candidates = self._workspace_candidates()
+            except Exception:  # noqa: BLE001
+                candidates = []
+            cycle = engine.cycle(
+                text=text, role=role, salience=salience, need_deficits=deficits,
+                affect={"valence": valence, "arousal": self._arousal(),
+                        "emotion": self._emotion()},
+                memory_items=memory_items, workspace_candidates=candidates,
+                body=body_summary,
+                prediction_error=float(getattr(self.psi._state, "prediction_error", 0.0) or 0.0),
+            )
+            for item in (cycle.get("broadcast") or [])[:4]:
+                if item.get("kind") == "memory":
+                    try:
+                        self.wm.add(f"浮现：{str(item.get('text'))[:70]}", salience=0.6,
+                                    source="dynamics")
+                    except Exception:  # noqa: BLE001
+                        pass
+            self._frame("dynamics.cycle", cycle.get("summary") or "认知动力学周期",
+                        source="self", salience=0.55,
+                        meta={"cycle_id": cycle.get("cycle_id"), "mode": cycle.get("mode"),
+                              "confidence": cycle.get("confidence")})
+            return cycle
+        except Exception as exc:  # noqa: BLE001
+            log("dynamics cycle failed:", repr(exc))
+            return None
+
     def _init_continuity_layer(self) -> None:
         """Repair the relationship clock and run the boot ritual on the stream."""
         persisted = self.persisted or {}
@@ -592,6 +639,10 @@ class LaapLifeform:
             self.nervous_system = NervousSystem(self.state_dir / "nervous_system.json")
         except Exception as exc:  # noqa: BLE001
             log("nervous system init failed:", repr(exc))
+        try:
+            self.dynamics = DynamicsEngine(self.state_dir / "dynamics.json")
+        except Exception as exc:  # noqa: BLE001
+            log("dynamics init failed:", repr(exc))
         cultivation_since = 0.0
         try:
             cstate = json.loads(
@@ -1285,6 +1336,10 @@ class LaapLifeform:
                 "nervous_system": {
                     key: (state.get("nervous_system") or {}).get(key)
                     for key in ("line", "loop_ok", "loop_total", "edges_active", "traces")
+                },
+                "dynamics": {
+                    key: (state.get("dynamics") or {}).get(key)
+                    for key in ("line", "cycle_count")
                 },
                 "continuity": continuity,
                 "turns": state.get("turns"),
@@ -2079,7 +2134,7 @@ class LaapLifeform:
 
     # ── ops ────────────────────────────────────────────────────────────
     def perceive(self, text: str, role: str = "user", intensity: float = 0.6) -> Dict[str, Any]:
-        text = str(text or "").strip()
+        text = redact_sensitive(str(text or "")).strip()
         if not text:
             return self.state()
         self.tick(text)
@@ -2162,6 +2217,7 @@ class LaapLifeform:
             log("drive tick failed:", repr(exc))
         self._ns_chain("perceive_user" if role == "user" else "perceive_tool",
                        detail=text[:80], payload={"role": role})
+        self._run_dynamics(text, role, valence, salience)
         self._emit(
             "perception.user" if role == "user" else "perception.tool",
             {"chars": len(text), "role": role, "intensity": round(float(intensity), 2)},
@@ -2331,7 +2387,9 @@ class LaapLifeform:
         steps: Optional[List[str]] = None,
         source: str = "self_inferred",
     ) -> Dict[str, Any]:
-        text = str(text or "").strip()
+        text = redact_sensitive(str(text or "")).strip()
+        subject = redact_sensitive(subject)
+        obj = redact_sensitive(obj)
         if not text and not (subject and obj):
             return {"ok": False, "receipt": "没有可记的内容", "state": self.state()}
         kind = str(kind or "episode").lower()
@@ -2898,6 +2956,8 @@ class LaapLifeform:
                         if getattr(self, "body_v2", None) is not None else {}),
             "nervous_system": (self.nervous_system.summary()
                                if getattr(self, "nervous_system", None) is not None else {}),
+            "dynamics": (self.dynamics.summary()
+                         if getattr(self, "dynamics", None) is not None else {}),
             "kernel": self._kernel_view(),
             "kernels": self.kernels.snapshot() if getattr(self, "kernels", None) is not None else {},
             "bus": self.bus.summary() if getattr(self, "bus", None) is not None else {},
@@ -3008,6 +3068,19 @@ def dispatch(life: LaapLifeform, op: str, params: Dict[str, Any]) -> Any:
                 str(params.get("topic") or "manual"),
                 str(params.get("detail") or ""), str(params.get("error") or ""))
         return {"ok": True, **extra, "nervous_system": ns.summary(),
+                "state": life.state()}
+    if op == "dynamics":
+        engine = getattr(life, "dynamics", None)
+        if engine is None:
+            return {"ok": False, "error": "dynamics unavailable"}
+        action = str(params.get("action") or "summary")
+        cycle = None
+        if action == "cycle":
+            cycle = life._run_dynamics(  # noqa: SLF001
+                str(params.get("text") or ""), str(params.get("role") or "user"),
+                float(params.get("valence") or 0.0), float(params.get("salience") or 0.5),
+            )
+        return {"ok": True, "cycle": cycle, "dynamics": engine.summary(),
                 "state": life.state()}
     if op == "self_packet":
         return life.self_packet()

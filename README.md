@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="license">
   <img src="https://img.shields.io/badge/python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="python">
   <img src="https://img.shields.io/badge/node-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="node">
-  <img src="https://img.shields.io/badge/version-0.14.0-brightgreen?style=flat-square" alt="version">
+  <img src="https://img.shields.io/badge/version-0.15.0-brightgreen?style=flat-square" alt="version">
 </p>
 
 **DSH-LAAP 是一个 DeepSeek Harness（DSH）的 Cordis Host 插件**：它把 LAAP（Living Agent Application Protocol，活体智能体协议）的认知内核接进 DSH 的 agent 循环，让模型在会话之间拥有**连续的内在状态**——会饿、会在意、会承诺、会记得自己做过什么、也会承认自己不确定。
@@ -196,6 +196,31 @@ v0.7 把「我会不会、我准不准」变成行动门槛：
 
 
 
+
+
+## 认知动力学 v1（v0.15.0）
+
+- `sidecar/laap_dynamics.py`（`laap.dynamics.v1`）：把认知接线变成每次感知后的
+  **注意竞争 → 全局工作空间广播**循环：
+  - 候选：当前感知、需求/承诺/意图/离线返回（workspace）、Memory Field 自动激活的
+    记忆、身体 nociception；
+  - 神经调质增益（可解释标量，非化学声明）：norepinephrine 警觉、dopamine 趋向、
+    serotonin 谨慎、oxytocin 社交；输入为需求缺口/唤醒/效价/伤害感受/预测误差；
+  - 竞争：softmax + 4 步 winner-take-all 放大 + 全局抑制，容量 4；
+  - 输出：focus、broadcast、mode/suggestion、confidence/uncertain、增益与输入；
+    body→recover_or_verify、承诺/意图→follow_through、记忆→recall_grounded、
+    需求→need_directed、否则 respond。
+- 集成：`perceive` 自动运行一轮；记忆场自动激活结果中靠前的记忆进入工作记忆
+  （“浮现：…”）；写 `dynamics.cycle` 意识流帧；`state.dynamics`、`self_packet`、
+  prompt 注入「此刻的认知动力学」；`dynamics` op（summary/cycle）。
+- 敏感信息脱敏：召回、动力学广播、工作记忆和意识流帧在输出/落盘前把常见 token/API key 替换为 `[REDACTED...]`；旧的原始记忆库可能仍含历史密钥，将在硬化阶段清理，已曝光的凭据应自行轮换。
+- 理论依据与边界见 [`docs/DYNAMICS.md`](docs/DYNAMICS.md)：全局工作空间、预测加工、
+  核心情绪/评估、神经动力学（竞争/吸引子/神经调质增益）、认知心理学（有限容量、
+  提取、元认知）；这是可解释原型，建议尚未强制驱动行动。
+
+```bash
+python sidecar/test_dynamics.py
+```
 
 ## 认知神经系统 v2（v0.14.0）
 

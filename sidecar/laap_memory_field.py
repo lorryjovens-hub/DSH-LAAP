@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from laap_memory_quality import contains_junk_marker, is_junk_concept, text_hash, tokenize
+from laap_redact import redact_sensitive
 
 SCHEMA = "laap.memory_field.v1"
 MAX_NODES = 400
@@ -178,7 +179,7 @@ class MemoryField:
                needs: Optional[Dict[str, float]] = None, ts: Optional[float] = None,
                origin: str = "", strength: float = 0.6, touch: bool = True,
                autosave: bool = True) -> Optional[Dict[str, Any]]:
-        text = re.sub(r"\s+", " ", str(text or "")).strip()[:800]
+        text = re.sub(r"\s+", " ", redact_sensitive(text)).strip()[:800]
         if len(text) < 3 or contains_junk_marker(text):
             return None
         kind = kind if kind in ("episode", "fact", "skill", "belief") else "episode"

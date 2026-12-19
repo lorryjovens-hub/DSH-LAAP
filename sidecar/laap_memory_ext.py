@@ -19,6 +19,7 @@ from collections import deque
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from laap_memory_quality import contains_junk_marker, is_junk_phrase
+from laap_redact import redact_sensitive
 
 # 中文虚词/高频无信息片段：巩固时不要把它们变成概念
 STOP_TOKENS = {
@@ -127,7 +128,7 @@ class WorkingMemory:
             try:
                 self.items.append(
                     {
-                        "content": str(item.get("content") or "")[:240],
+                        "content": redact_sensitive(item.get("content") or "")[:240],
                         "salience": float(item.get("salience") or 0.5),
                         "at": float(item.get("at") or time.time()),
                         "source": str(item.get("source") or ""),
@@ -137,7 +138,7 @@ class WorkingMemory:
                 continue
 
     def add(self, content: str, salience: float = 0.5, source: str = "") -> None:
-        text = str(content or "").strip()
+        text = redact_sensitive(str(content or "").strip())
         if not text:
             return
         existing = next((i for i in self.items if i["content"][:60] == text[:60]), None)

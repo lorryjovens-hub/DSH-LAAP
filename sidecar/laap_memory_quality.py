@@ -26,6 +26,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from laap_redact import redact_sensitive
+
 HARD_JUNK_MARKERS = ("concept related to", "反复出现于", "最长频繁子串")
 
 # Function words / generic fragments that carried no memory value when mined
@@ -317,7 +319,7 @@ def merge_recall(groups: Iterable[Tuple[str, List[Dict[str, Any]]]], *,
                 scores.append(0.0)
         max_score = max(scores) or 1.0
         for index, (item, raw) in enumerate(zip(clean, scores)):
-            text = _norm(item.get("text"))
+            text = redact_sensitive(_norm(item.get("text")))
             normalized = re.sub(r"\s+", " ", text.lower())[:220]
             key = hashlib.sha1(normalized.encode("utf-8")).hexdigest()
             raw_rel = raw / max_score if max_score > 0 else 0.0
