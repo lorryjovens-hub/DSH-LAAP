@@ -64,6 +64,8 @@ from laap_narrative import NarrativeEngine
 from laap_beliefs import BeliefStore, extract_owner_facts
 from laap_agency import AgencyEngine
 from laap_persona import PersonaEngine
+from laap_diary import DiaryEngine
+from laap_memory_eval import rerank_results
 
 LOG_PREFIX = "[laap-sidecar]"
 
@@ -199,6 +201,7 @@ class LaapLifeform:
         self.narrative_engine = None
         self.beliefs = None
         self.persona_engine = None
+        self.diary = None
         self.last_user_at = 0.0
         self.agency = None
         self.contract_log = None
@@ -772,6 +775,11 @@ class LaapLifeform:
             self.persona_engine = PersonaEngine(self.state_dir / "persona.json")
         except Exception as exc:  # noqa: BLE001
             log("persona engine init failed:", repr(exc))
+        try:
+            self.diary = DiaryEngine(self.state_dir / "diary.json",
+                                     self.state_dir / "diary")
+        except Exception as exc:  # noqa: BLE001
+            log("diary engine init failed:", repr(exc))
         cultivation_since = 0.0
         try:
             cstate = json.loads(
@@ -1074,6 +1082,96 @@ class LaapLifeform:
                 "last_user_at": round(last, 3),
                 "since_last_user_s": round(gap, 1) if gap is not None else None,
                 "line": line}
+
+    def _refresh_diary(self, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        engine = getattr(self, "diary", None)
+        if engine is None:
+            return None
+        now = float(now if now is not None else time.time())
+        try:
+            journal = getattr(self, "stream", None)
+            frames = journal.recent(limit=800) if journal is not None else []
+            date = time.strftime("%Y-%m-%d", time.localtime(now))
+            try:
+                day_start = time.mktime(time.strptime(date + " 00:00:00", "%Y-%m-%d %H:%M:%S"))
+            except Exception:  # noqa: BLE001
+                day_start = now - 86400
+            today = [f for f in frames if float(f.get("ts") or 0.0) >= day_start]
+            user_frames = [f for f in today if f.get("kind") == "perception.user"]
+            quotes = []
+            for frame in user_frames[-3:]:
+                text = str(frame.get("content") or "").strip()
+                if text.startswith("用户说："):
+                    text = text[4:]
+                if text:
+                    quotes.append(text[:120])
+            results = [f for f in today if f.get("kind") == "action.result"]
+            success = 0
+            for frame in results:
+                meta = frame.get("meta") if isinstance(frame.get("meta"), dict) else {}
+                if meta.get("success") in (True, "true", 1):
+                    success += 1
+            commitments = list(getattr(self.drive, "commitments", []) or [])
+            closed_today = [c for c in commitments
+                            if c.get("status") in ("done", "abandoned")
+                            and float(c.get("closed_at") or 0.0) >= day_start]
+            kept = sum(1 for c in closed_today if c.get("status") == "done")
+            dropped = sum(1 for c in closed_today if c.get("status") == "abandoned")
+            open_items = []
+            try:
+                open_items = [str(c.get("summary") or c.get("action") or "")[:80]
+                              for c in (self.drive.open_commitments() or [])][:3]
+            except Exception:  # noqa: BLE001
+                open_items = []
+            agency_line = ""
+            try:
+                if getattr(self, "agency", None) is not None:
+                    agency_line = str((self.agency.summary() or {}).get("line") or "")
+            except Exception:  # noqa: BLE001
+                agency_line = ""
+            relation_line = ""
+            try:
+                if getattr(self, "relationship_kernel", None) is not None:
+                    relation_line = str(self.relationship_kernel.line() or "")
+            except Exception:  # noqa: BLE001
+                relation_line = ""
+            growth_line = ""
+            try:
+                if getattr(self, "cultivation", None) is not None:
+                    growth_line = str(self.cultivation.life_line() or "")
+            except Exception:  # noqa: BLE001
+                growth_line = ""
+            beliefs_line = ""
+            try:
+                if getattr(self, "beliefs", None) is not None:
+                    beliefs_line = str((self.beliefs.summary() or {}).get("line") or "")
+            except Exception:  # noqa: BLE001
+                beliefs_line = ""
+            narrative_line = ""
+            try:
+                if getattr(self, "narrative_engine", None) is not None:
+                    narrative_line = str(self.narrative_engine.current_line() or "")
+            except Exception:  # noqa: BLE001
+                narrative_line = ""
+            facts = {
+                "user_quotes": quotes, "frames": len(today),
+                "user_msgs": len(user_frames), "reflections": sum(
+                    1 for f in today if f.get("kind") == "reflection"),
+                "action_results": len(results), "action_success": success,
+                "promises_kept": kept, "promises_dropped": dropped,
+                "open_commitments": open_items, "agency_line": agency_line,
+                "relationship_line": relation_line, "growth_line": growth_line,
+                "beliefs_line": beliefs_line, "narrative_line": narrative_line,
+            }
+            evidence = {
+                "date": date, "frame_seqs": [f.get("seq") for f in today][-60:],
+                "user_msgs": len(user_frames), "actions": len(results),
+                "closed_commitments": [c.get("id") for c in closed_today],
+            }
+            return engine.write_entry(date, facts, evidence=evidence, now=now)
+        except Exception as exc:  # noqa: BLE001
+            log("diary refresh failed:", repr(exc))
+            return None
 
     def _record_provenance(self, content: str, source: str = "self_inferred",
                            ref: str = "") -> None:
@@ -1601,6 +1699,13 @@ class LaapLifeform:
         temporal_line = self._temporal_view().get("line")
         if temporal_line:
             lines.append("【现在】" + str(temporal_line))
+        try:
+            if getattr(self, "diary", None) is not None:
+                diary_line = (self.diary.summary() or {}).get("line") or ""
+                if diary_line:
+                    lines.append("我今天的日记：" + str(diary_line)[:180])
+        except Exception:  # noqa: BLE001
+            pass
         agency_line = ""
         try:
             if getattr(self, "agency", None) is not None:
@@ -1683,6 +1788,10 @@ class LaapLifeform:
                 "persona": {
                     key: (state.get("persona_engine") or {}).get(key)
                     for key in ("name", "line", "lived_facts", "self_story")
+                },
+                "diary": {
+                    key: (state.get("diary") or {}).get(key)
+                    for key in ("line", "entries", "latest_date")
                 },
                 "continuity": continuity,
                 "turns": state.get("turns"),
@@ -2738,6 +2847,10 @@ class LaapLifeform:
             if field_items:
                 groups.insert(0, ("field", field_items))
         results = merge_recall(groups, query=query, limit=limit + 3)
+        try:
+            results = rerank_results(results, query)
+        except Exception as exc:  # noqa: BLE001
+            log("recall rerank failed:", repr(exc))
         self._ns_chain("recall", detail=query[:80])
         return {
             "query": query, "results": results[: limit + 3],
@@ -2960,6 +3073,7 @@ class LaapLifeform:
         self._refresh_narrative()
         self._refresh_persona()
         self._agency_tick()
+        self._refresh_diary()
         return {
             "ok": True,
             "reflection": reflection,
@@ -3413,6 +3527,8 @@ class LaapLifeform:
             "persona_engine": (self.persona_engine.summary()
                                if getattr(self, "persona_engine", None) is not None else {}),
             "temporal": self._temporal_view(),
+            "diary": (self.diary.summary()
+                      if getattr(self, "diary", None) is not None else {}),
             "kernel": self._kernel_view(),
             "kernels": self.kernels.snapshot() if getattr(self, "kernels", None) is not None else {},
             "bus": self.bus.summary() if getattr(self, "bus", None) is not None else {},
@@ -3617,6 +3733,21 @@ def dispatch(life: LaapLifeform, op: str, params: Dict[str, Any]) -> Any:
                 goal_id = str(current.get("id") or "")
             result = engine.veto(goal_id, reason=str(params.get("reason") or ""))
         return {"ok": True, "result": result, "agency": engine.summary(),
+                "state": life.state()}
+    if op == "diary":
+        engine = getattr(life, "diary", None)
+        if engine is None:
+            return {"ok": False, "error": "diary engine unavailable"}
+        action = str(params.get("action") or "summary")
+        result: Any = None
+        if action == "refresh":
+            result = life._refresh_diary()  # noqa: SLF001
+        elif action == "get":
+            result = engine.get(str(params.get("date") or ""))
+        elif action == "list":
+            result = [{"date": e.get("date"), "gist": e.get("gist"),
+                       "updated_at": e.get("updated_at")} for e in engine.entries[-14:]]
+        return {"ok": True, "result": result, "diary": engine.summary(),
                 "state": life.state()}
     if op == "self_packet":
         return life.self_packet()

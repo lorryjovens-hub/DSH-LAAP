@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="license">
   <img src="https://img.shields.io/badge/python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="python">
   <img src="https://img.shields.io/badge/node-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="node">
-  <img src="https://img.shields.io/badge/version-0.22.0-brightgreen?style=flat-square" alt="version">
+  <img src="https://img.shields.io/badge/version-0.23.0-brightgreen?style=flat-square" alt="version">
 </p>
 
 **DSH-LAAP 是一个 DeepSeek Harness（DSH）的 Cordis Host 插件**：它把 LAAP（Living Agent Application Protocol，活体智能体协议）的认知内核接进 DSH 的 agent 循环，让模型在会话之间拥有**连续的内在状态**——会饿、会在意、会承诺、会记得自己做过什么、也会承认自己不确定。
@@ -204,6 +204,20 @@ v0.7 把「我会不会、我准不准」变成行动门槛：
 
 
 
+
+
+## 每日自述日记、记忆调试器与检索评测（v0.23.0）
+
+- `sidecar/laap_diary.py`（`laap.diary.v1`）：每次 reflect 后生成/更新当天私有日记
+  `diary/YYYY-MM-DD.md`；内容只用真实记录（用户原话、帧数、反思、行动结果、承诺
+  兑现/放弃、自主目标、关系/成长/信念/章节），带 `evidence.frame_seqs`，不调用模型、
+  不补写；`diary` op（summary/get/list/refresh），注入 state/self_packet/prompt。
+- `scripts/memory_eval.py`：在状态**副本**上运行记忆调试与 Recall@k/MRR 评测（不改
+  线上状态）；`scripts/memory_eval_qa.jsonl` 为 11 道真实历史题（自建小集）。
+- 召回合并后加词面重排（精确短语/明确词覆盖），修复强特征（如 repo 名）被通用词
+  掩埋；真实状态副本：重排前 Recall@5 0.9091/MRR 0.4091 → 重排后 **1.0 / 0.9545**
+  （11 题、确定性检索，不代表生成质量）。
+- 测试：`test_diary.py`、`test_memory_eval.py`；文档 [`docs/DIARY.md`](docs/DIARY.md)。
 
 ## 人设层 v1、时间锚与主人事实（v0.22.0）
 

@@ -913,6 +913,7 @@ export function apply(ctx, config) {
         }
         if (state.agency?.line) lines.push(`我的自主行动：${String(state.agency.line).slice(0, 200)}`)
         if (state.temporal?.line) lines.push(`【现在】${String(state.temporal.line).slice(0, 180)}`)
+        if (state.diary?.line) lines.push(`我今天的日记：${String(state.diary.line).slice(0, 180)}`)
         if (Array.isArray(state.persona_engine?.prompt_lines)) {
           for (const pLine of state.persona_engine.prompt_lines.slice(0, 5)) {
             lines.push(String(pLine).slice(0, 220))
