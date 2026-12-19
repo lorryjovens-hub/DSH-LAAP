@@ -41,3 +41,10 @@ python scripts/memory_eval.py --state-dir ~/.laap --k 5 \
 
 - `sidecar/test_diary.py`：日记渲染、证据、幂等、sidecar reflect 写入、重启持久化。
 - `sidecar/test_memory_eval.py`：Recall@k/MRR 计算、重排、QA 集校验。
+
+## 回合摘要（v0.24.0）
+
+`reflect` 额外把最近一条用户消息与本次反思输出合成
+`你说：…；我：…` 的短摘要，写入情景记忆（IMPORTANT/RELEVANT 优先级取决于成功）
+与记忆场；相同摘要不重复写入。这样下次回忆既有用户原话，也有“这一轮做成了
+什么”；`last_user_text` 会跨重启保留。

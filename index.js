@@ -991,7 +991,7 @@ export function apply(ctx, config) {
       try {
         const toolName = String(exec?.name ?? '')
         if (toolName && !toolName.startsWith('laap_')) {
-          const args = exec?.input ?? exec?.args ?? exec?.parameters ?? {}
+          const args = exec?.arguments ?? exec?.input ?? exec?.args ?? exec?.parameters ?? {}
           // 本地 sidecar，正常毫秒级；极端情况不拖住工具调用
           await Promise.race([
             client.request('tool_predict', { tool: toolName, args }).catch(() => undefined),
@@ -1016,7 +1016,7 @@ export function apply(ctx, config) {
     } catch {
       output = ''
     }
-    const args = exec?.input ?? exec?.args ?? exec?.parameters ?? {}
+    const args = exec?.arguments ?? exec?.input ?? exec?.args ?? exec?.parameters ?? {}
     client
       .request('tool_verify', { tool: toolName, ok, output: String(output ?? '').slice(0, 2000), args })
       .then((payload) => {

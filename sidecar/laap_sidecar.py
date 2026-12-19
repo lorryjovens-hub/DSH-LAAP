@@ -62,7 +62,7 @@ from laap_dynamics import DynamicsEngine, metacognitive_gate
 from laap_redact import redact_sensitive
 from laap_narrative import NarrativeEngine
 from laap_beliefs import BeliefStore, extract_owner_facts
-from laap_agency import AgencyEngine
+from laap_agency import AgencyEngine, independent_success
 from laap_persona import PersonaEngine
 from laap_diary import DiaryEngine
 from laap_memory_eval import rerank_results
@@ -297,6 +297,10 @@ class LaapLifeform:
             self.last_user_at = float((self.persisted or {}).get("last_user_at") or 0.0)
         except Exception:  # noqa: BLE001
             self.last_user_at = 0.0
+        try:
+            self.last_user_text = str((self.persisted or {}).get("last_user_text") or "")[:400]
+        except Exception:  # noqa: BLE001
+            self.last_user_text = ""
         # 生命线：跨进程的「我还活着」账本（醒来次数、离开时长、下次想醒的间隔）
         try:
             self._lifeline: Dict[str, Any] = dict((self.persisted or {}).get("lifeline") or {})
@@ -682,9 +686,9 @@ class LaapLifeform:
                         continue
                     if frame.get("kind") == "action.result":
                         meta = frame.get("meta") if isinstance(frame.get("meta"), dict) else {}
-                        if meta.get("independent"):
+                        if independent_success(meta):
                             return {"level": "independent",
-                                    "detail": "independent action result after adoption"}
+                                    "detail": "independent successful action after adoption"}
         except Exception:  # noqa: BLE001
             pass
         return {"level": "self_report", "detail": "no independent evidence after adoption"}
@@ -1082,6 +1086,41 @@ class LaapLifeform:
                 "last_user_at": round(last, 3),
                 "since_last_user_s": round(gap, 1) if gap is not None else None,
                 "line": line}
+
+    def _remember_turn_summary(self, output: str = "", success: bool = True) -> bool:
+        """Persist a concise user+assistant turn summary into episodic/field memory."""
+        try:
+            user_text = str(getattr(self, "last_user_text", "") or "").strip()
+            assistant = " ".join(str(output or "").split())
+            if not user_text and not assistant:
+                return False
+            parts = []
+            if user_text:
+                parts.append("你说：" + user_text[:160])
+            if assistant:
+                parts.append("我：" + assistant[:200])
+            text = "；".join(parts)[:500]
+            if not text or text == getattr(self, "_last_turn_summary", ""):
+                return False
+            priority = (self.eng["MemoryPriority"].IMPORTANT if success
+                        else self.eng["MemoryPriority"].RELEVANT)
+            self.episodic.encode_episode(
+                text, emotional_valence=0.15 if success else -0.2,
+                emotional_arousal=0.5, priority=priority,
+            )
+            try:
+                if getattr(self, "memory_field", None) is not None:
+                    self.memory_field.encode("episode", text, source="self_inferred",
+                                             verified=False, confidence=0.6,
+                                             origin="turn_summary",
+                                             needs={"competence": 0.5})
+            except Exception:  # noqa: BLE001
+                pass
+            self._last_turn_summary = text
+            return True
+        except Exception as exc:  # noqa: BLE001
+            log("turn summary failed:", repr(exc))
+            return False
 
     def _refresh_diary(self, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
         engine = getattr(self, "diary", None)
@@ -1631,6 +1670,7 @@ class LaapLifeform:
             "bond": self.bond.to_dict(),
             "relationship_since": float(getattr(self, "relationship_since", 0.0) or 0.0),
             "last_user_at": float(getattr(self, "last_user_at", 0.0) or 0.0),
+            "last_user_text": str(getattr(self, "last_user_text", "") or "")[:400],
         }
 
     def _contract_from(self, data: Dict[str, Any]) -> Dict[str, Any]:
@@ -2381,7 +2421,7 @@ class LaapLifeform:
     def tool_predict(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """G1 事前：工具调用前先说出预期（由 tools/pre-execute 触发）。"""
         tool = str(params.get("tool") or "").strip()
-        args = params.get("args") if isinstance(params.get("args"), dict) else {}
+        args = _tool_args_dict(params.get("args"))
         if not tool:
             return {"ok": False, "reason": "empty_tool"}
         capability = ""
@@ -2412,7 +2452,7 @@ class LaapLifeform:
         tool = str(params.get("tool") or "").strip()
         ok = bool(params.get("ok", True))
         output = params.get("output")
-        args = params.get("args") if isinstance(params.get("args"), dict) else {}
+        args = _tool_args_dict(params.get("args"))
         capability = ""
         if getattr(self, "body", None) is not None:
             try:
@@ -2641,6 +2681,7 @@ class LaapLifeform:
                 log("episode encode failed:", repr(exc))
         if role == "user":
             self.last_user_at = time.time()
+            self.last_user_text = str(text or "")[:400]
             self._extract_owner_facts(text)
             self._vault_store(f"用户说：{text[:800]}", "conversation",
                               importance=0.45 + min(0.4, salience), source="user_said")
@@ -2997,6 +3038,7 @@ class LaapLifeform:
             self.self_view.attribute(output or "这一轮的行动", did_i_cause=success, confidence=0.7)
         except Exception as exc:  # noqa: BLE001
             log("attribution failed:", repr(exc))
+        self._remember_turn_summary(output, success)
         # 自传体：把「做过什么」写成一条会留下来的关键事件（不是最近 N 条消息）
         try:
             Event = self.eng["AutobiographicalEvent"]
@@ -3878,6 +3920,20 @@ def dispatch(life: LaapLifeform, op: str, params: Dict[str, Any]) -> Any:
     if op == "shutdown":
         return {"ok": True, "bye": True}
     raise ValueError(f"unknown op: {op}")
+
+
+def _tool_args_dict(value: Any) -> Dict[str, Any]:
+    """Tool hooks may deliver args as a dict or a JSON string."""
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:  # noqa: BLE001
+            pass
+    return {}
 
 
 def main() -> int:

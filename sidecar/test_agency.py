@@ -11,7 +11,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from laap_agency import AgencyEngine  # noqa: E402
+from laap_agency import AgencyEngine, independent_success  # noqa: E402
 
 LAAP_ROOT = Path("/root/workspace/laap-AGI")
 PYTHON = Path(sys.executable)
@@ -161,6 +161,10 @@ def test_evidence_levels():
         assert strong and strong["status"] == "done"
         assert strong["verification"]["level"] == "independent"
         assert engine.summary(now=later + 1)["counts"].get("done_unverified") == 1
+        # an independent failure must never count as goal evidence
+        assert independent_success({"independent": True, "success": False}) is False
+        assert independent_success({"independent": True, "success": True}) is True
+        assert independent_success({"independent": False, "success": True}) is False
     finally:
         shutil.rmtree(root, ignore_errors=True)
 

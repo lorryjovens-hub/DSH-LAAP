@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="license">
   <img src="https://img.shields.io/badge/python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="python">
   <img src="https://img.shields.io/badge/node-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="node">
-  <img src="https://img.shields.io/badge/version-0.23.0-brightgreen?style=flat-square" alt="version">
+  <img src="https://img.shields.io/badge/version-0.24.0-brightgreen?style=flat-square" alt="version">
 </p>
 
 **DSH-LAAP 是一个 DeepSeek Harness（DSH）的 Cordis Host 插件**：它把 LAAP（Living Agent Application Protocol，活体智能体协议）的认知内核接进 DSH 的 agent 循环，让模型在会话之间拥有**连续的内在状态**——会饿、会在意、会承诺、会记得自己做过什么、也会承认自己不确定。
@@ -205,6 +205,21 @@ v0.7 把「我会不会、我准不准」变成行动门槛：
 
 
 
+
+
+## 回合记忆与独立核验修复（v0.24.0）
+
+- **回合记忆**：`reflect` 自动把“你说 + 我做了”写成短摘要，写入情景记忆与记忆场
+  （`_remember_turn_summary`），相同摘要不重复；补充此前只存用户原话、不存
+  “这一轮做成了什么”的空洞。`last_user_text` 随状态持久化。
+- **自主证据修复**：`independent_success()` 要求独立核验且成功，独立核验的失败
+  动作不再能作为自主目标完成证据；`_agency_evidence` 改用它。
+- **工具钩子修复**：DSH 的 `ToolExecution` 把工具参数放在 `exec.arguments`，
+  插件却读 `exec.input/args/parameters`，所以 `tool_predict/tool_verify` 一直收到
+  空参数，文件动作走不到独立核验（这正是独立核验率长期约 4% 的根因）。已改为
+  `exec.arguments` 优先；sidecar 也兼容 dict / JSON 字符串（`test_tool_args.py`）。
+  注意：插件 JS 修改需重启 DSH App 才生效。
+- 测试：`test_turn_memory.py`、`test_tool_args.py`；全量 40 项通过。
 
 ## 每日自述日记、记忆调试器与检索评测（v0.23.0）
 

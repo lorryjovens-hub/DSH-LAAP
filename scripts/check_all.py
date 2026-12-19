@@ -45,7 +45,8 @@ def main(argv: List[str] | None = None) -> int:
             node_tail = repr(exc)
         print(f"{'PASS' if node_ok else 'FAIL'} node --check index.js {node_tail}")
     failed = [name for name, ok, _sec, _tail in results if not ok]
-    print(f"\n{len(results) - len(failed)}/{len(results)} sidecar tests passed; "
+    print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed; "
+          f"sidecar_tests={len(results)}; "
           f"node_check={'ok' if node_ok else 'failed'}; {time.time() - started:.1f}s")
     return 0 if not failed and node_ok else 1
 

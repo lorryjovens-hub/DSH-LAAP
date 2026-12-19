@@ -26,6 +26,12 @@ DEFAULT_CONFIG = {
 }
 
 
+def independent_success(meta: Any) -> bool:
+    """A verified action only counts when the independent verdict says success."""
+    return (isinstance(meta, dict) and bool(meta.get("independent"))
+            and meta.get("success") is True)
+
+
 def _goal_id(now: float, count: int) -> str:
     return f"self-{int(now * 1000)}-{count}"
 
