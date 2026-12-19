@@ -93,6 +93,33 @@ def _kind_gain(kind: str, gains: Dict[str, Any]) -> float:
     return 0.5 * ne + 0.5 * da
 
 
+def metacognitive_gate(decision: Dict[str, Any],
+                       last_cycle: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Let the latest attention cycle downgrade 'allow' to 'verify_first'."""
+    out = dict(decision or {})
+    reasons: List[str] = []
+    if isinstance(last_cycle, dict):
+        if last_cycle.get("mode") == "recover_or_verify":
+            reasons.append("注意在恢复/核验模式")
+        if last_cycle.get("uncertain"):
+            reasons.append("最近一轮注意/记忆置信不足")
+        try:
+            confidence = float(last_cycle.get("confidence") or 0.0)
+            if 0.0 < confidence < 0.35:
+                reasons.append("注意置信度低于 0.35")
+        except (TypeError, ValueError):
+            pass
+    if reasons:
+        out["metacognitive"] = {"reasons": reasons, "original": out.get("decision"),
+                                "downgraded": False}
+        if out.get("decision") == "allow":
+            out["decision"] = "verify_first"
+            out["because"] = ((out.get("because") or "")
+                              + "；元认知门：" + "；".join(reasons) + "，先小步验证")
+            out["metacognitive"]["downgraded"] = True
+    return out
+
+
 def _softmax(values: List[float], temperature: float = 0.7) -> List[float]:
     if not values:
         return []

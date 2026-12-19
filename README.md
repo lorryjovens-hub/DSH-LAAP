@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="license">
   <img src="https://img.shields.io/badge/python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="python">
   <img src="https://img.shields.io/badge/node-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="node">
-  <img src="https://img.shields.io/badge/version-0.16.0-brightgreen?style=flat-square" alt="version">
+  <img src="https://img.shields.io/badge/version-0.17.0-brightgreen?style=flat-square" alt="version">
 </p>
 
 **DSH-LAAP 是一个 DeepSeek Harness（DSH）的 Cordis Host 插件**：它把 LAAP（Living Agent Application Protocol，活体智能体协议）的认知内核接进 DSH 的 agent 循环，让模型在会话之间拥有**连续的内在状态**——会饿、会在意、会承诺、会记得自己做过什么、也会承认自己不确定。
@@ -198,6 +198,22 @@ v0.7 把「我会不会、我准不准」变成行动门槛：
 
 
 
+
+
+## 自我叙事章节、元认知门与旧密钥清洗（v0.17.0）
+
+- **自我叙事 v1**（`laap_narrative.py`，`laap.narrative.v1`）：从意识流帧 + 未完成
+  承诺/意图生成确定性章节，带来源帧序号、证据、时间范围与模型元数据；不调用模型
+  润色、不让自述污染事实。`narrative` op、boot「上一章」、prompt「我的自传章节」、
+  `state.narrative_engine`、`self_packet`；章节生成追加 `summary` 帧（最多 20 章）。
+- **元认知门**：`laap_dynamics.metacognitive_gate` 把最近一轮注意/身体置信接入
+  `decide`：`allow` 在 recovery/uncertain/低置信时降为 `verify_first`；`confirm/refuse`
+  不被软化；降级写 `metacognition.gate` 帧。注意/身体/记忆置信第一次真正影响行动。
+- **旧状态密钥清洗**：`scripts/scrub_secrets.py`（dry-run/--apply+备份）扫描明文
+  状态并脱敏；跳过加密 Vault/二进制并明确报告；运行时所有记忆/召回/意识流/工作
+  记忆/动力学/self_packet 写入继续脱敏。旧 Vault 口令感知清洗与凭据轮换仍需处理。
+- 测试：`test_narrative.py`、`test_scrub.py`；文档 [`docs/NARRATIVE.md`](docs/NARRATIVE.md)、
+  [`docs/HARDENING.md`](docs/HARDENING.md)。
 
 ## 多客户端适配、声音/关系生命周期与跨模型验证装置（v0.16.0）
 

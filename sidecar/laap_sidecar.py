@@ -58,8 +58,9 @@ from laap_identity_kernel import IdentityKernel
 from laap_voice import VoiceStore, check_style
 from laap_body_v2 import BodySchemaV2
 from laap_nervous_system import NervousSystem
-from laap_dynamics import DynamicsEngine
+from laap_dynamics import DynamicsEngine, metacognitive_gate
 from laap_redact import redact_sensitive
+from laap_narrative import NarrativeEngine
 
 LOG_PREFIX = "[laap-sidecar]"
 
@@ -192,6 +193,7 @@ class LaapLifeform:
         self.body_v2 = None
         self.nervous_system = None
         self.dynamics = None
+        self.narrative_engine = None
         self.contract_log = None
         self.provenance = None
         try:
@@ -643,6 +645,10 @@ class LaapLifeform:
             self.dynamics = DynamicsEngine(self.state_dir / "dynamics.json")
         except Exception as exc:  # noqa: BLE001
             log("dynamics init failed:", repr(exc))
+        try:
+            self.narrative_engine = NarrativeEngine(self.state_dir / "narrative.json")
+        except Exception as exc:  # noqa: BLE001
+            log("narrative engine init failed:", repr(exc))
         cultivation_since = 0.0
         try:
             cstate = json.loads(
@@ -757,6 +763,14 @@ class LaapLifeform:
                 bits.append("首次醒来，尚无帧史")
             bits.append("身份锚已确认" if identity_ok else "身份锚未确认")
             bits.append(f"我们相识 {days} 天")
+            chapter_line = ""
+            try:
+                if getattr(self, "narrative_engine", None) is not None:
+                    chapter_line = self.narrative_engine.current_line()
+                    if chapter_line:
+                        bits.append("上一章：" + chapter_line[:160])
+            except Exception:  # noqa: BLE001
+                chapter_line = ""
             if model_switched:
                 bits.append(f"检测到模型切换（{model_switched['from']} → "
                             f"{model_switched['to']}）：身份/关系/声音仍由内核保持")
@@ -773,7 +787,7 @@ class LaapLifeform:
                 "open_commitments": len(open_items), "pending_intention": pending,
                 "continuity": str(self.continuity or "")[:12], "turns_before": prior_turns,
                 "model_id": self.model_id, "session_id": self.session_id,
-                "model_switched": model_switched, "line": line,
+                "model_switched": model_switched, "chapter": chapter_line, "line": line,
             }
             self.boot_packet = boot
             self._frame("boot", "醒来：" + line, source="self", salience=0.6,
@@ -786,6 +800,39 @@ class LaapLifeform:
     def mark_sleep(self) -> None:
         """Record the sleep frame before the process exits."""
         self._frame("sleep", "进程退出，进入睡眠；状态已保存", source="self", salience=0.4)
+        self._refresh_narrative(force=False)
+
+    def _refresh_narrative(self, force: bool = False) -> Optional[Dict[str, Any]]:
+        engine = getattr(self, "narrative_engine", None)
+        journal = getattr(self, "stream", None)
+        if engine is None or journal is None:
+            return None
+        try:
+            commitments: List[Dict[str, Any]] = []
+            try:
+                commitments = self.drive.open_commitments() or []
+            except Exception:  # noqa: BLE001
+                pass
+            pending = ""
+            try:
+                status = self.drive.status() or {}
+                pending_obj = status.get("pending") or {}
+                if isinstance(pending_obj, dict):
+                    pending = str(pending_obj.get("action") or "")
+            except Exception:  # noqa: BLE001
+                pass
+            chapter = engine.build(journal, commitments=commitments, pending=pending,
+                                   force=force, model_id=self.model_id)
+            if chapter:
+                self._frame("summary", "阶段总结：" + str(chapter.get("summary") or ""),
+                            source="self", salience=0.5,
+                            meta={"chapter_id": chapter.get("id"),
+                                  "frame_range": [chapter.get("first_seq"),
+                                                  chapter.get("last_seq")]})
+            return chapter
+        except Exception as exc:  # noqa: BLE001
+            log("narrative refresh failed:", repr(exc))
+            return None
 
     def _record_provenance(self, content: str, source: str = "self_inferred",
                            ref: str = "") -> None:
@@ -1303,6 +1350,14 @@ class LaapLifeform:
             lines.append("身份核对告警：" + "；".join(str(x) for x in identity["mismatch"]))
         if relation_summary.get("line"):
             lines.append("我和你的关系：" + str(relation_summary.get("line"))[:140])
+        narrative_line = ""
+        try:
+            if getattr(self, "narrative_engine", None) is not None:
+                narrative_line = self.narrative_engine.current_line()
+                if narrative_line:
+                    lines.append("我的上一章：" + narrative_line[:180])
+        except Exception:  # noqa: BLE001
+            narrative_line = ""
         try:
             commitments = state.get("commitments") or []
             summaries = [str(item.get("summary") or item.get("action") or "")[:80]
@@ -1353,6 +1408,10 @@ class LaapLifeform:
                 "dynamics": {
                     key: (state.get("dynamics") or {}).get(key)
                     for key in ("line", "cycle_count")
+                },
+                "narrative_engine": {
+                    key: (state.get("narrative_engine") or {}).get(key)
+                    for key in ("line", "chapters")
                 },
                 "continuity": continuity,
                 "turns": state.get("turns"),
@@ -2594,6 +2653,7 @@ class LaapLifeform:
                     meta={"success": bool(success), "connection": bool(connection)})
         self._ns_chain("reflect", detail=(output or "")[:80],
                        payload={"success": bool(success)})
+        self._refresh_narrative()
         return {
             "ok": True,
             "reflection": reflection,
@@ -2683,6 +2743,23 @@ class LaapLifeform:
     def decide(self, action: str) -> Dict[str, Any]:
         """行动前的价值仲裁：allow / verify_first / confirm / refuse。"""
         result = self.self_view.decide(action)
+        try:
+            last_cycle = None
+            if getattr(self, "dynamics", None) is not None:
+                last_cycle = self.dynamics.last_cycle
+            gated = metacognitive_gate(result, last_cycle)
+            if gated.get("metacognitive", {}).get("downgraded"):
+                self._frame(
+                    "metacognition.gate",
+                    f"元认知门：{str(action)[:80]} allow→verify_first（"
+                    + "；".join(gated["metacognitive"].get("reasons") or []) + "）",
+                    source="self", salience=0.55,
+                    meta={"action": str(action)[:120],
+                          "reasons": gated["metacognitive"].get("reasons")},
+                )
+            result = gated
+        except Exception as exc:  # noqa: BLE001
+            log("metacognitive gate failed:", repr(exc))
         self._save(force=True)
         return {"ok": True, **result, "state": self.state()}
 
@@ -2992,6 +3069,8 @@ class LaapLifeform:
                                if getattr(self, "nervous_system", None) is not None else {}),
             "dynamics": (self.dynamics.summary()
                          if getattr(self, "dynamics", None) is not None else {}),
+            "narrative_engine": (self.narrative_engine.summary()
+                                 if getattr(self, "narrative_engine", None) is not None else {}),
             "kernel": self._kernel_view(),
             "kernels": self.kernels.snapshot() if getattr(self, "kernels", None) is not None else {},
             "bus": self.bus.summary() if getattr(self, "bus", None) is not None else {},
@@ -3115,6 +3194,16 @@ def dispatch(life: LaapLifeform, op: str, params: Dict[str, Any]) -> Any:
                 float(params.get("valence") or 0.0), float(params.get("salience") or 0.5),
             )
         return {"ok": True, "cycle": cycle, "dynamics": engine.summary(),
+                "state": life.state()}
+    if op == "narrative":
+        engine = getattr(life, "narrative_engine", None)
+        if engine is None:
+            return {"ok": False, "error": "narrative engine unavailable"}
+        action = str(params.get("action") or "summary")
+        chapter = None
+        if action in ("build", "force"):
+            chapter = life._refresh_narrative(force=True)  # noqa: SLF001
+        return {"ok": True, "chapter": chapter, "narrative_engine": engine.summary(),
                 "state": life.state()}
     if op == "self_packet":
         return life.self_packet()

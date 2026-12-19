@@ -19,7 +19,7 @@ SCHEMA = "laap.stream.v1"
 FRAME_KINDS = ("boot", "wake", "gap", "perception.user", "perception.tool",
                "intention.commit", "intention.close", "action", "action.result",
                "reflection", "summary", "sleep", "body.nociception", "body.error",
-               "dynamics.cycle")
+               "dynamics.cycle", "metacognition.gate")
 
 
 def canonical_json(obj: Any) -> str:
