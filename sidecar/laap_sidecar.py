@@ -52,7 +52,10 @@ from laap_memory_quality import (LexicalMemoryIndex, cleanup_engines, contains_j
                                  merge_recall)
 from laap_memory_field import MemoryField, need_tags_from_text
 from laap_stream import ConsciousStreamJournal
-from laap_relationship import days_since, relationship_since, repair_bond_clock
+from laap_relationship import (RelationshipKernel, days_since, relationship_since,
+                               repair_bond_clock)
+from laap_identity_kernel import IdentityKernel
+from laap_voice import VoiceStore, check_style
 
 LOG_PREFIX = "[laap-sidecar]"
 
@@ -179,6 +182,9 @@ class LaapLifeform:
         self.stream = None
         self.boot_packet: Dict[str, Any] = {}
         self.relationship_since = 0.0
+        self.identity_kernel = None
+        self.voice = None
+        self.relationship_kernel = None
         self.contract_log = None
         self.provenance = None
         try:
@@ -540,6 +546,17 @@ class LaapLifeform:
     def _init_continuity_layer(self) -> None:
         """Repair the relationship clock and run the boot ritual on the stream."""
         persisted = self.persisted or {}
+        try:
+            self.identity_kernel = IdentityKernel(
+                self.state_dir / "identity_kernel.json", persona=self.persona,
+                identity=getattr(self, "identity", {}) or {},
+            )
+        except Exception as exc:  # noqa: BLE001
+            log("identity kernel init failed:", repr(exc))
+        try:
+            self.voice = VoiceStore(self.state_dir / "voice" / "exemplars.jsonl")
+        except Exception as exc:  # noqa: BLE001
+            log("voice store init failed:", repr(exc))
         cultivation_since = 0.0
         try:
             cstate = json.loads(
@@ -570,6 +587,23 @@ class LaapLifeform:
                     log("relationship clock repaired:", repair)
             except Exception as exc:  # noqa: BLE001
                 log("relationship repair failed:", repr(exc))
+        bond_after = None
+        if bond_mod is not None:
+            try:
+                bond_after = bond_mod.load_bond() or {}
+            except Exception:  # noqa: BLE001
+                bond_after = None
+        try:
+            self.relationship_kernel = RelationshipKernel(self.state_dir / "relationship.json")
+            self.relationship_kernel.ensure(
+                since=self.relationship_since,
+                user_name=str((bond_after or {}).get("user_name")
+                              or getattr(getattr(self, "bond", None), "user_name", "")
+                              or "朋友"),
+                bond=bond_after,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log("relationship kernel init failed:", repr(exc))
         try:
             self.stream = ConsciousStreamJournal(self.state_dir)
         except Exception as exc:  # noqa: BLE001
@@ -614,6 +648,20 @@ class LaapLifeform:
             except Exception:  # noqa: BLE001
                 anchor = ""
             identity_ok = bool(identity.get("available"))
+            kernel = getattr(self, "identity_kernel", None)
+            if kernel is not None:
+                identity_ok = identity_ok and not kernel.tampered and not kernel.mismatch
+            model_switched = None
+            try:
+                previous_model = ""
+                for item in reversed(journal.recent(limit=40)):
+                    if item.get("model_id"):
+                        previous_model = str(item.get("model_id"))
+                        break
+                if self.model_id and previous_model and previous_model != self.model_id:
+                    model_switched = {"from": previous_model, "to": self.model_id}
+            except Exception:  # noqa: BLE001
+                model_switched = None
             bits = []
             if last:
                 bits.append(f"上一帧在 {gap_hours:.1f} 小时前" if gap_hours >= 1.0 else "上一帧刚刚")
@@ -623,6 +671,9 @@ class LaapLifeform:
                 bits.append("首次醒来，尚无帧史")
             bits.append("身份锚已确认" if identity_ok else "身份锚未确认")
             bits.append(f"我们相识 {days} 天")
+            if model_switched:
+                bits.append(f"检测到模型切换（{model_switched['from']} → "
+                            f"{model_switched['to']}）：身份/关系/声音仍由内核保持")
             if open_items:
                 bits.append(f"未完成承诺 {len(open_items)} 条")
             if pending:
@@ -635,7 +686,8 @@ class LaapLifeform:
                 "relationship_since": round(self.relationship_since, 3),
                 "open_commitments": len(open_items), "pending_intention": pending,
                 "continuity": str(self.continuity or "")[:12], "turns_before": prior_turns,
-                "model_id": self.model_id, "session_id": self.session_id, "line": line,
+                "model_id": self.model_id, "session_id": self.session_id,
+                "model_switched": model_switched, "line": line,
             }
             self.boot_packet = boot
             self._frame("boot", "醒来：" + line, source="self", salience=0.6,
@@ -1144,6 +1196,62 @@ class LaapLifeform:
         return {"ok": True, "schema": contract.get("schema"),
                 "digest": contract_digest(contract), "contract": contract,
                 "verify": verification}
+
+    def self_packet(self) -> Dict[str, Any]:
+        """Model/client-agnostic waking packet (laap.packet.v1)."""
+        state = self.state()
+        kernel = getattr(self, "identity_kernel", None)
+        voice = getattr(self, "voice", None)
+        relation = getattr(self, "relationship_kernel", None)
+        boot = dict(getattr(self, "boot_packet", {}) or {})
+        identity = kernel.summary() if kernel is not None else {}
+        relation_summary = relation.summary() if relation is not None else {}
+        lines: List[str] = []
+        if boot.get("line"):
+            lines.append("我的醒来：" + str(boot.get("line"))[:240])
+        if identity.get("voice_line"):
+            lines.append("我的声音内核：" + str(identity.get("voice_line"))[:220])
+        if identity.get("mismatch"):
+            lines.append("身份核对告警：" + "；".join(str(x) for x in identity["mismatch"]))
+        if relation_summary.get("line"):
+            lines.append("我和你的关系：" + str(relation_summary.get("line"))[:140])
+        stream_summary = state.get("stream") or {}
+        continuity = str(state.get("continuity") or "")
+        stream_note = (f"；意识流 {stream_summary.get('frames')} 帧，链尾 "
+                       f"{stream_summary.get('chain_tip') or '—'}"
+                       if stream_summary.get("frames") else "")
+        lines.append(f"连续性：{continuity[:20]}…{stream_note}")
+        drive = state.get("drive") if isinstance(state.get("drive"), dict) else {}
+        packet = {
+            "schema": "laap.packet.v1",
+            "generated_at": now_iso(),
+            "boot": boot,
+            "identity": identity,
+            "voice": {
+                "spec": ((kernel.contract.get("voice") if kernel is not None else {}) or {}),
+                "store": voice.summary() if voice is not None else {},
+                "exemplars": voice.recent(5) if voice is not None else [],
+            },
+            "relationship": relation_summary,
+            "stream": stream_summary,
+            "state": {
+                "name": state.get("name"),
+                "needs": state.get("needs"),
+                "emotion": state.get("emotion"),
+                "mood": state.get("mood"),
+                "attention": state.get("attention"),
+                "dominant": state.get("dominant"),
+                "commitments": state.get("commitments") or [],
+                "pending": drive.get("pending") if isinstance(drive, dict) else None,
+                "memory_field": state.get("memory_field") or {},
+                "continuity": continuity,
+                "turns": state.get("turns"),
+            },
+            "model_id": self.model_id,
+            "session_id": self.session_id,
+            "lines": lines,
+        }
+        return {"ok": True, "packet": packet, "lines": lines}
 
     def provenance_summary(self) -> Dict[str, Any]:
         if getattr(self, "provenance", None) is None:
@@ -2718,6 +2826,12 @@ class LaapLifeform:
                 "since": round(float(getattr(self, "relationship_since", 0.0) or 0.0), 3),
                 "days": days_since(float(getattr(self, "relationship_since", 0.0) or 0.0)),
             },
+            "identity_kernel": (self.identity_kernel.summary()
+                                if getattr(self, "identity_kernel", None) is not None else {}),
+            "voice": (self.voice.summary()
+                      if getattr(self, "voice", None) is not None else {}),
+            "relationship_kernel": (self.relationship_kernel.summary()
+                                    if getattr(self, "relationship_kernel", None) is not None else {}),
             "as_of": now_iso(),
         }
 
@@ -2764,6 +2878,33 @@ def dispatch(life: LaapLifeform, op: str, params: Dict[str, Any]) -> Any:
         return {"ok": True, "frames": journal.recent(limit=limit, kinds=kinds),
                 "summary": journal.summary(), "verify": journal.verify_chain(),
                 "boot": dict(getattr(life, "boot_packet", {}) or {})}
+    if op == "self_kernel":
+        action = str(params.get("action") or "summary")
+        kernel = getattr(life, "identity_kernel", None)
+        voice = getattr(life, "voice", None)
+        relation = getattr(life, "relationship_kernel", None)
+        if action == "update_voice" and kernel is not None:
+            patch = params.get("voice") if isinstance(params.get("voice"), dict) else {}
+            kernel.update_voice(patch)
+        elif action == "voice_exemplar" and voice is not None:
+            voice.add(str(params.get("text") or ""), context=str(params.get("context") or ""))
+        elif action == "check_style":
+            spec = (kernel.contract.get("voice") if kernel is not None else None)
+            return {"ok": True, "style_check": check_style(str(params.get("text") or ""), spec)}
+        elif action == "relationship_event" and relation is not None:
+            relation.add_event(str(params.get("kind") or "note"),
+                               str(params.get("text") or ""),
+                               source=str(params.get("source") or "user_said"))
+        return {
+            "ok": True,
+            "identity_kernel": kernel.summary() if kernel is not None else {},
+            "voice": {"store": voice.summary() if voice is not None else {},
+                      "exemplars": voice.recent(5) if voice is not None else []},
+            "relationship_kernel": relation.summary() if relation is not None else {},
+            "boot": dict(getattr(life, "boot_packet", {}) or {}),
+        }
+    if op == "self_packet":
+        return life.self_packet()
     if op == "perceive":
         return life.perceive(
             params.get("text", ""),

@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="license">
   <img src="https://img.shields.io/badge/python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="python">
   <img src="https://img.shields.io/badge/node-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="node">
-  <img src="https://img.shields.io/badge/version-0.11.0-brightgreen?style=flat-square" alt="version">
+  <img src="https://img.shields.io/badge/version-0.12.0-brightgreen?style=flat-square" alt="version">
 </p>
 
 **DSH-LAAP 是一个 DeepSeek Harness（DSH）的 Cordis Host 插件**：它把 LAAP（Living Agent Application Protocol，活体智能体协议）的认知内核接进 DSH 的 agent 循环，让模型在会话之间拥有**连续的内在状态**——会饿、会在意、会承诺、会记得自己做过什么、也会承认自己不确定。
@@ -193,6 +193,21 @@ v0.7 把「我会不会、我准不准」变成行动门槛：
 
 
 
+
+
+## 主体性内核 v1：Identity / Voice / Relationship（v0.12.0）
+
+- **Identity Kernel**（`identity_kernel.json`，`laap.identity.v1`）：名字/来源/锚/价值观/边界/声音/关系契约 + digest；启动参数不一致只记 mismatch，不覆盖；手工改文件标 tampered；唯一显式修改入口是 `update_voice`。
+- **Voice**（`sidecar/laap_voice.py`）：用户认可的样本库（去重、封顶 100）+ 启发式 `check_style`（模板化/禁用项/过长/表情过多），不自动调用模型重写。
+- **Relationship Kernel**（`relationship.json`，`laap.relationship.v1`）：关系起点、阶段、亲密度、事件时间线；里程碑/事件去重；不补造历史丢失数据。
+- **模型切换**：boot 检测近期帧最后一个非空 `model_id`，不同则写 `model_switched` 与醒来行；identity/voice/relationship 契约与 digest 保持不变；模型 id 只做帧元数据。
+- **统一醒来包**：sidecar 新增 `self_packet` op（`laap.packet.v1`），给任意客户端/模型适配器同一份身份、声音、关系、boot、stream、需求/承诺与注入行；DSH 仍从 state 同源字段注入。
+
+```bash
+python sidecar/test_self_kernel.py
+```
+
+细节见 [`docs/SELF-KERNEL.md`](docs/SELF-KERNEL.md)。注意：真实跨模型行为验证仍待模型路由；风格检查尚未接入生成后重试。
 
 ## 连续性层 v1：意识流帧、醒来核对、关系时钟（v0.11.0）
 

@@ -9,7 +9,10 @@ repairs the bond file without inventing history.
 from __future__ import annotations
 
 import time
+import json
+import os
 from datetime import date, datetime
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 TOLERANCE_SECONDS = 86400.0
@@ -98,3 +101,119 @@ def repair_bond_clock(bond_mod: Any, since: float, user_name: str = "朋友",
     except Exception as exc:  # noqa: BLE001
         result["error"] = repr(exc)
     return result
+
+
+class RelationshipKernel:
+    """Structured, persistent relationship timeline (user-owned, model-independent)."""
+
+    SCHEMA = "laap.relationship.v1"
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.error = ""
+        self.data: Dict[str, Any] = {
+            "schema": self.SCHEMA, "since": 0.0, "user_name": "朋友",
+            "stage": "", "closeness": 0.0, "interactions": 0,
+            "events": [], "preferences": [], "boundaries": [],
+        }
+        self._load()
+
+    def _load(self) -> None:
+        if not self.path.exists():
+            return
+        try:
+            loaded = json.loads(self.path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            self.error = repr(exc)
+            return
+        if isinstance(loaded, dict) and loaded.get("schema") == self.SCHEMA:
+            self.data.update(loaded)
+            if not isinstance(self.data.get("events"), list):
+                self.data["events"] = []
+        else:
+            self.error = "unsupported relationship kernel schema"
+
+    def _save(self) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_name(self.path.name + ".tmp")
+            tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self.path)
+        except Exception as exc:  # noqa: BLE001
+            self.error = repr(exc)
+
+    def add_event(self, kind: str, text: str, *, source: str = "user_said",
+                  ts: Optional[float] = None, meta: Optional[Dict[str, Any]] = None) -> bool:
+        text = str(text or "").strip()[:300]
+        kind = str(kind or "note")[:30]
+        if not text:
+            return False
+        events = self.data.setdefault("events", [])
+        if any(item.get("kind") == kind and item.get("text") == text for item in events[-100:]):
+            return False
+        events.append({"ts": round(float(ts if ts is not None else time.time()), 3),
+                       "kind": kind, "text": text, "source": str(source or "")[:30],
+                       "meta": meta if isinstance(meta, dict) else {}})
+        self.data["events"] = events[-300:]
+        self._save()
+        return True
+
+    def ensure(self, *, since: float, user_name: str = "朋友",
+               bond: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        changed = False
+        since = float(since or 0.0)
+        if since > 0:
+            current = float(self.data.get("since") or 0.0)
+            if current <= 0 or since < current:
+                self.data["since"] = since
+                changed = True
+        if user_name and self.data.get("user_name") != user_name:
+            self.data["user_name"] = user_name
+            changed = True
+        if isinstance(bond, dict):
+            for key, target in (("attachment_stage", "stage"), ("bond_level", "closeness"),
+                                ("total_interactions", "interactions")):
+                value = bond.get(key)
+                if value is not None and self.data.get(target) != value:
+                    self.data[target] = value
+                    changed = True
+            for milestone in (bond.get("milestones") or []):
+                text = str(milestone or "").strip()
+                if not text:
+                    continue
+                existing = {item.get("text") for item in self.data.get("events", [])}
+                if text not in existing:
+                    self.data.setdefault("events", []).append({
+                        "ts": round(time.time(), 3), "kind": "milestone",
+                        "text": text[:300], "source": "bond", "meta": {},
+                    })
+                    changed = True
+        if changed:
+            self.data["events"] = self.data.get("events", [])[-300:]
+            self._save()
+        return self.summary()
+
+    def recent_events(self, limit: int = 5) -> list:
+        return list(self.data.get("events") or [])[-max(1, min(20, int(limit or 5))):]
+
+    def line(self) -> str:
+        days = days_since(float(self.data.get("since") or 0.0))
+        stage = str(self.data.get("stage") or "初识")
+        closeness = float(self.data.get("closeness") or 0.0)
+        events = len(self.data.get("events") or [])
+        return (f"相识 {days} 天，{stage}（亲密度 {closeness:.0f}/100），"
+                f"关系时间线 {events} 条")
+
+    def summary(self) -> Dict[str, Any]:
+        data = self.data
+        return {
+            "available": True, "schema": self.SCHEMA,
+            "since": round(float(data.get("since") or 0.0), 3),
+            "days": days_since(float(data.get("since") or 0.0)),
+            "user_name": data.get("user_name"),
+            "stage": data.get("stage"), "closeness": data.get("closeness"),
+            "interactions": data.get("interactions"),
+            "events_count": len(data.get("events") or []),
+            "recent_events": self.recent_events(3),
+            "line": self.line(), "error": self.error,
+        }

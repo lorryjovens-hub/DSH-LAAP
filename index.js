@@ -884,8 +884,16 @@ export function apply(ctx, config) {
         const wm = Array.isArray(state.working_memory) ? state.working_memory : []
         if (wm.length) lines.push(`心里正放着：${wm.slice(-2).map((i) => i.content).join('；')}`)
         if (state.style?.line) lines.push(`我的说话方式：${state.style.line}`)
+        if (state.identity_kernel?.voice_line) lines.push(`我的声音内核：${String(state.identity_kernel.voice_line).slice(0, 220)}`)
+        if (Array.isArray(state.identity_kernel?.mismatch) && state.identity_kernel.mismatch.length) {
+          lines.push(`身份核对告警：${state.identity_kernel.mismatch.join('；')}（不跟随模型/客户端参数改身份）`)
+        }
         if (state.meta?.bias_line) lines.push(`我最近的思维偏差：${state.meta.bias_line}`)
-        if (state.bond?.summary) lines.push(`我和你的关系：${String(state.bond.summary).slice(0, 100)}`)
+        if (state.relationship_kernel?.line) {
+          lines.push(`我和你的关系：${String(state.relationship_kernel.line).slice(0, 120)}`)
+        } else if (state.bond?.summary) {
+          lines.push(`我和你的关系：${String(state.bond.summary).slice(0, 100)}`)
+        }
         if (state.cultivation?.life_line) lines.push(`我的成长：${String(state.cultivation.life_line).slice(0, 140)}`)
         if (state.body?.capabilities) {
           const b = state.body
