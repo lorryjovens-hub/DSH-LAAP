@@ -36,6 +36,15 @@ def unit() -> None:
         assert stats["mean_brier"] is not None and stats["mean_brier"] < 0.2, stats
         assert stats["skill"] is not None, stats
         assert len(stats["buckets"]) >= 1, stats
+        # 核验来源可区分：独立真值 / 执行层未核验 / 执行失败
+        ledger.predict("read", {}, prior=0.8)
+        ledger.verify("read", True, outcome_score=1.0, source="independent")
+        ledger.predict("read", {}, prior=0.8)
+        ledger.verify("read", True, source="unverified_execution_ok")
+        sources = ledger.stats_view()["sources"]
+        assert sources["independent"] == 1, sources
+        assert sources["unverified_execution_ok"] == 1, sources
+        assert sources["unspecified"] == 5, sources
         # 冷启动先验：没有 prior 时也能给出概率
         cold = ledger.predict("bash", {})
         assert 0.0 < cold["p"] < 1.0, cold
@@ -72,6 +81,14 @@ def integration() -> None:
         assert verified["ok"] is True, verified
         assert verified["verdict"]["score"] == 1.0, verified
         assert verified["prediction"]["ok"] is True, verified
+        # 执行层 ok=True 但退出码非 0 → 外部真值优先，反馈必须按失败
+        ask({"id": 31, "op": "tool_predict", "params": {"tool": "bash", "args": {"command": "false"}}})
+        failed = ask({"id": 32, "op": "tool_verify", "params": {
+            "tool": "bash", "ok": True, "output": "boom [exit code: 1]", "args": {"command": "false"}}})["data"]
+        assert failed["outcome"]["success"] is False, failed
+        assert failed["outcome"]["basis"] == "independent", failed
+        assert failed["score"] == 0.3, failed
+        assert failed["verdict"]["score"] == 0.0, failed
         state_out = ask({"id": 4, "op": "state"})["data"]
         assert state_out["predict"]["n"] >= 1, state_out["predict"]
         assert state_out["ground_truth"]["independent"] >= 1, state_out["ground_truth"]

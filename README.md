@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="license">
   <img src="https://img.shields.io/badge/python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="python">
   <img src="https://img.shields.io/badge/node-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="node">
-  <img src="https://img.shields.io/badge/version-0.6.0-brightgreen?style=flat-square" alt="version">
+  <img src="https://img.shields.io/badge/version-0.7.1-brightgreen?style=flat-square" alt="version">
 </p>
 
 **DSH-LAAP 是一个 DeepSeek Harness（DSH）的 Cordis Host 插件**：它把 LAAP（Living Agent Application Protocol，活体智能体协议）的认知内核接进 DSH 的 agent 循环，让模型在会话之间拥有**连续的内在状态**——会饿、会在意、会承诺、会记得自己做过什么、也会承认自己不确定。
@@ -53,7 +53,8 @@ DSH-LAAP 在 DSH 里补上四样东西：
 ```
 【LAAP 内在状态 · 你此刻真实的样子】
 我是：LAAP（原型 deepseek），来自 laap-AGI，诞生于 2026-11
-我此刻在意：certainty(0.99)、relatedness(0.85)、competence(0.77)
+我的需求满足度：certainty(0.99)、relatedness(0.85)、competence(0.77)
+我此刻在意（缺口）：autonomy 缺 0.42
 我的情绪：亲近而明亮（joyful，唤醒 0.23）
 我的注意力：idle；自我临在 0.43
 我的边界：还不稳：conversation（会做，但别让我一个人扛）
@@ -155,6 +156,27 @@ v0.7 把「我会不会、我准不准」变成行动门槛：
 | **每轮可见** | `state()` 输出 `self_assess`（逐域自评）、`commitments`（未结承诺）、`memory_maintenance`（固化/遗忘计数），注入里显示「我自评还不稳：…」 |
 
 `laap_intent action=gate` 是这条链的入口：问一句「这事我会不会」，返回 `verify_first` 就先验证再放大。测试：`sidecar/test_selfmodel_decision.py`。
+
+## 反馈口径与 PSI 归因（v0.7.1）
+
+这一版修的是「反馈被错误记账」的问题：
+
+- **执行层 OK ≠ 语义成功**：`tools/result` 的 `ok` 只说明调用没报错。现在由
+  `laap_eval.resolve_outcome()` 统一解析：独立真值优先；执行层失败算失败；
+  只有执行层 OK 时记为 `unverified_execution_ok`，不再冒充已验证成功。
+- **所有回写用同一个结论**：self_model / drive / body 都按解析后的 `success`
+  记账；预测账本按来源分桶（`independent`、`unverified_execution_ok`、
+  `self_report`、`execution_failure`），注入里显示独立真值的覆盖数。
+- **需求按来源归因**：一般行动成功不再满足 growth；growth 只由真实学习事件
+  （写入新事实/技能、巩固出新主题）满足。关键词只是弱线索，autonomy 不再因
+  用户说「你觉得呢」而满足；autonomy 由自己选择并关闭的 freedom 承诺满足。
+  `laap_reflect` 的成功是自报，按 `self_report` 降权。
+- **注入语义**：原「我此刻在意」显示的是满足度（高值），现改为
+  「我的需求满足度」；「我此刻在意（缺口）」按 urgency 排序，不再把饱和值
+  当成在意。
+
+测试：`sidecar/test_psi.py`（剥夺/边际递减/归因/承诺满足/关键词不再刷 autonomy）、
+`sidecar/test_eval.py`、`sidecar/test_predict.py`。
 
 ## 8 内核与认知总线（v0.6.0）
 

@@ -52,6 +52,7 @@ class PredictionLedger:
             "sum_brier": 0.0,
             "sum_abs_error": 0.0,
             "buckets": {},  # "0".."9" -> [n, sum_p, sum_y]
+            "sources": {},  # independent / execution_failure / unverified_execution_ok
             "last": [],
         }
         self._load()
@@ -65,6 +66,7 @@ class PredictionLedger:
                     for key in ("n", "sum_brier", "sum_abs_error"):
                         self.stats[key] = data.get(key, self.stats[key])
                     self.stats["buckets"] = data.get("buckets") or {}
+                    self.stats["sources"] = data.get("sources") or {}
         except Exception:  # noqa: BLE001
             pass
         try:
@@ -138,7 +140,13 @@ class PredictionLedger:
                 self._open.pop(tool, None)
 
     # ── 事后 ───────────────────────────────────────────────────────────
-    def verify(self, tool: str, ok: bool, outcome_score: Optional[float] = None) -> Dict[str, Any]:
+    def verify(
+        self,
+        tool: str,
+        ok: bool,
+        outcome_score: Optional[float] = None,
+        source: str = "unspecified",
+    ) -> Dict[str, Any]:
         """用真值核验；返回 Brier / 惊讶度 / 校准。没有事前预测就明说没有。"""
         tool = str(tool or "").strip()
         pending = self._open.get(tool) or []
@@ -161,6 +169,9 @@ class PredictionLedger:
         self.stats["n"] = int(self.stats["n"]) + 1
         self.stats["sum_brier"] = float(self.stats["sum_brier"]) + brier
         self.stats["sum_abs_error"] = float(self.stats["sum_abs_error"]) + surprise
+        source = str(source or "unspecified")
+        sources = self.stats.setdefault("sources", {})
+        sources[source] = int(sources.get(source, 0)) + 1
         bucket = str(_bucket(p))
         entry = self.stats["buckets"].setdefault(bucket, [0, 0.0, 0.0])
         entry[0] += 1
@@ -176,6 +187,7 @@ class PredictionLedger:
             "surprise": round(surprise, 4),
             "why": record.get("why"),
             "id": record.get("id"),
+            "source": source,
         }
         self.records = (self.records + [verified])[-300:]
         try:
@@ -194,6 +206,7 @@ class PredictionLedger:
             "mean_brier": round(float(self.stats["sum_brier"]) / max(1, n), 4),
             "mean_abs_error": round(float(self.stats["sum_abs_error"]) / max(1, n), 4),
             "n": n,
+            "source": source,
         }
 
     # ── 读数 ───────────────────────────────────────────────────────────
@@ -223,6 +236,7 @@ class PredictionLedger:
             else None,
             "skill": sharp,
             "buckets": buckets,
+            "sources": dict(self.stats.get("sources") or {}),
             "recent": self.records[-5:],
             "pending": sum(len(v) for v in self._open.values()),
         }

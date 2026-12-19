@@ -7,7 +7,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from laap_eval import GroundTruth  # noqa: E402
+from laap_eval import GroundTruth, resolve_outcome  # noqa: E402
 
 
 def main():
@@ -51,6 +51,17 @@ def main():
         verdict = gt.adjudicate("unknown_tool", {}, False, "")
         assert verdict["score"] == 0.0, verdict
 
+        # 7) 结果口径：独立真值优先；执行层 OK 只是「调用没报错」
+        shell = gt.adjudicate("bash", {"command": "false"}, True, "boom [exit code: 1]")
+        resolved = resolve_outcome(shell, True)
+        assert resolved["success"] is False, resolved
+        assert resolved["basis"] == "independent", resolved
+        assert resolve_outcome(shell, False)["success"] is False
+        unverified = {"score": None, "independent": False, "evidence": []}
+        assert resolve_outcome(unverified, True) == {
+            "success": True, "basis": "unverified_execution_ok", "independent": False, "score": 1.0
+        }, resolve_outcome(unverified, True)
+        assert resolve_outcome(unverified, False)["basis"] == "execution_failure"
         stats = gt.stats_view()
         assert stats["independent"] >= 4, stats
         assert stats["disagreements"] >= 1, stats

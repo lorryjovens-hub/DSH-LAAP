@@ -256,17 +256,34 @@ class DriveEngine:
     def open_commitments(self) -> List[Dict[str, Any]]:
         return [c for c in self.commitments if c.get("status") == "open"]
 
-    def apply_outcome(self, success: bool, intensity: float = 1.0) -> Dict[str, float]:
-        """行动结果回写需求 —— 这就是断掉的那条反馈弧。"""
+    def apply_outcome(self, success: bool, intensity: float = 1.0,
+                      basis: str = "unspecified") -> Dict[str, float]:
+        """行动结果回写需求 —— 按核验来源分层，不把「调用没报错」当真实成功。
+
+        basis: independent（独立真值）、unverified_execution_ok、self_report、
+        execution_failure、unspecified。growth 不由一般行动结果满足，只由
+        真正的学习事件（写入新事实/技能、巩固出新知识）满足。
+        """
         gains: Dict[str, float] = {}
+        verified = basis == "independent"
+        strength = 1.0 if verified else 0.35
         if success:
-            gains["competence"] = self.core.satisfy("competence", 0.10 * intensity, quality=0.9)
-            gains["certainty"] = self.core.satisfy("certainty", 0.05 * intensity, quality=0.8)
-            gains["growth"] = self.core.satisfy("growth", 0.04 * intensity, quality=0.7)
+            comp = self.core.satisfy("competence", 0.10 * intensity * strength,
+                                     quality=0.9 if verified else 0.5)
+            cert = self.core.satisfy("certainty", 0.05 * intensity * strength,
+                                     quality=0.8 if verified else 0.5)
+            if comp:
+                gains["competence"] = comp
+            if cert:
+                gains["certainty"] = cert
         else:
-            self.core.frustrate("certainty", 0.06 * intensity)
-            self.core.frustrate("competence", 0.04 * intensity)
-            gains["certainty"] = -0.06 * intensity
+            fail_strength = 1.0 if verified else 0.5
+            cert = self.core.frustrate("certainty", 0.06 * intensity * fail_strength)
+            comp = self.core.frustrate("competence", 0.04 * intensity * fail_strength)
+            if cert:
+                gains["certainty"] = -cert
+            if comp:
+                gains["competence"] = -comp
         return {k: round(v, 4) for k, v in gains.items() if abs(v) > 1e-6}
 
     def status(self) -> Dict[str, Any]:

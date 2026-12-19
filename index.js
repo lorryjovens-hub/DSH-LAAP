@@ -795,7 +795,7 @@ export function apply(ctx, config) {
           `我是：${state.name}（原型 ${state.archetype}），来自 ${state.origin}，诞生于 ${state.born_at}`,
         ]
         if (state.anchor) lines.push(`我永远不会忘：${state.anchor}`)
-        lines.push(`我此刻在意：${formatNeeds(state.needs)}`)
+        lines.push(`我的需求满足度：${formatNeeds(state.needs)}`)
         lines.push(`我的情绪：${state.mood ?? state.emotion}（${state.emotion}，唤醒 ${state.arousal}）`)
         lines.push(`我的注意力：${state.attention}；自我临在 ${state.self_presence}`)
         if (Array.isArray(state.recent_memories) && state.recent_memories.length) {
@@ -809,7 +809,7 @@ export function apply(ctx, config) {
             .slice(0, 2)
             .filter(([, value]) => Number(value) > 0.15)
             .map(([key, value]) => `${key} 缺 ${Number(value).toFixed(2)}`)
-          if (urgent.length) lines.push(`我饿着：${urgent.join('、')}`)
+          if (urgent.length) lines.push(`我此刻在意（缺口）：${urgent.join('、')}`)
         }
         const intention = cache.intention ?? state.drive?.pending
         if (intention) {
@@ -864,13 +864,20 @@ export function apply(ctx, config) {
         // G1/G2：预测准不准、外部核验有没有打脸
         const pred = state.predict ?? {}
         if (pred.n >= 3 && pred.mean_abs_error !== null && pred.mean_abs_error !== undefined) {
+          const predSources = pred.sources ?? {}
+          const indepCount = Number(predSources.independent ?? 0)
+          const grounded = indepCount > 0
+            ? `，其中 ${indepCount}/${pred.n} 次有独立真值`
+            : '，尚无独立真值'
           lines.push(
-            `我的判断：${pred.n} 次事前预测，平均偏差 ${Number(pred.mean_abs_error).toFixed(2)}（技巧分 ${pred.skill ?? '—'}）`,
+            `我的判断：${pred.n} 次事前预测，平均偏差 ${Number(pred.mean_abs_error).toFixed(2)}（技巧分 ${pred.skill ?? '—'}${grounded}）`,
           )
         }
         const gt = state.ground_truth ?? {}
         if (gt.independent && gt.disagreements) {
-          lines.push(`外部核验：${gt.independent} 次独立复核，其中 ${gt.disagreements} 次与我的自报不一致`)
+          lines.push(
+            `外部核验：${gt.independent} 次独立复核，其中 ${gt.disagreements} 次执行层报 OK、但真值判定未成功（已按真值回写）`,
+          )
         }
         const offline = state.offline ?? {}
         if (offline.summary && offline.at && Date.now() / 1000 - Number(offline.at) < 6 * 3600) {
@@ -941,7 +948,7 @@ export function apply(ctx, config) {
     client
       .request('tool_verify', { tool: toolName, ok, output: String(output ?? '').slice(0, 2000), args })
       .then((payload) => {
-        if (payload?.verdict?.agreed === false) log(`工具 ${toolName}：自报与独立核验不一致`)
+        if (payload?.verdict?.agreed === false) log(`工具 ${toolName}：执行层状态与外部真值不一致`)
         if (payload?.prediction?.brier !== undefined) log(`工具 ${toolName}：预测误差 ${payload.prediction.brier}`)
       })
       .catch((error) => log(`tool verify failed: ${error.message}`))

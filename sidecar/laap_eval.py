@@ -74,6 +74,35 @@ def _output_text(output: Any, limit: int = 4000) -> str:
         return str(output)[:limit]
 
 
+def resolve_outcome(verdict: Optional[Dict[str, Any]], tool_ok: bool) -> Dict[str, Any]:
+    """Collapse independent truth and the tool-layer OK flag into one outcome.
+
+    The DSH hook's ``ok`` means "the tool call completed without a tool-layer
+    error", not "the semantic action succeeded" (a shell command may exit
+    non-zero while the call itself is not an error). An independent verdict is
+    authoritative when present; otherwise an execution failure is authoritative
+    and execution-layer OK is recorded as an unverified success.
+    """
+    verdict = verdict if isinstance(verdict, dict) else {}
+    score = verdict.get("score")
+    independent = bool(verdict.get("independent")) and isinstance(score, (int, float))
+    if independent:
+        success = float(score) >= 0.5
+        basis = "independent"
+    elif not tool_ok:
+        success = False
+        basis = "execution_failure"
+    else:
+        success = True
+        basis = "unverified_execution_ok"
+    return {
+        "success": success,
+        "basis": basis,
+        "independent": independent,
+        "score": float(score) if independent else (1.0 if success else 0.0),
+    }
+
+
 class GroundTruth:
     """给每个行动判真值：independent=True 时才拿来校准。"""
 

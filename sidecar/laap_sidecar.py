@@ -6,10 +6,12 @@ Reads one JSON request per line on stdin, writes one JSON response per line on
 stdout. Everything else goes to stderr.
 
 Engines used (from the laap-AGI checkout, pinned by LAAP_ROOT):
-  - psi_core.engine.PsiCoreEngine        five-need PSI cycle (decay, attention, emotion)
   - laap.agi.conscious.ConsciousStream   global workspace, qualia, attention, narrative
   - laap.agi.memory_system               episodic / semantic / procedural memory
   - laap.agi.self_model.EmergentSelfModel  learned skills, calibration, autobiography
+
+The five-need PSI loop lives in laap_core.SetpointPsiEngine (setpoint
+deprivation), not in the legacy psi_core engine.
 
 The sidecar owns no model calls: the DSH model is the voice cortex. State is
 persisted atomically under --state-dir so a restart resumes the same life.
@@ -40,7 +42,7 @@ from laap_meta import MetaView
 from laap_self import SelfView
 from laap_world import WorldView
 from laap_workspace import SalienceWorkspace
-from laap_eval import GroundTruth
+from laap_eval import GroundTruth, resolve_outcome
 from laap_predict import PredictionLedger
 from laap_bus import CognitiveBus
 from laap_kernels import KernelRegistry
@@ -64,7 +66,6 @@ def load_engines(laap_root: Path):
     if str(laap_root) not in sys.path:
         sys.path.insert(0, str(laap_root))
 
-    from psi_core.engine import PsiCoreEngine  # noqa: E402
     from laap.agi.conscious import ConsciousStream  # noqa: E402
     from laap.agi.memory_system import (  # noqa: E402
         EpisodicMemory,
@@ -81,7 +82,6 @@ def load_engines(laap_root: Path):
     )
 
     return {
-        "PsiCoreEngine": PsiCoreEngine,
         "ConsciousStream": ConsciousStream,
         "EpisodicMemory": EpisodicMemory,
         "SemanticMemory": SemanticMemory,
@@ -1296,8 +1296,11 @@ class LaapLifeform:
                         {
                             "id": "truth:disagree",
                             "kind": "ground_truth",
-                            "text": f"有 {gst['disagreements']} 次「工具自报成功」被独立核验否定",
-                            "base": 0.7,
+                            "text": (
+                                f"有 {gst['disagreements']} 次工具执行层报 OK、"
+                                "但外部真值判定未成功（已按真值回写）"
+                            ),
+                            "base": 0.55,
                             "why": "外部真值不一致",
                         }
                     )
@@ -1415,14 +1418,19 @@ class LaapLifeform:
             except Exception as exc:  # noqa: BLE001
                 log("ground truth failed:", repr(exc))
         independent = verdict.get("score")
-        score = 0.85 if ok else 0.3
-        if independent is not None:
+        outcome = resolve_outcome(verdict, bool(ok))
+        success = bool(outcome["success"])
+        score = 0.85 if success else 0.3
+        if outcome["independent"]:
             score = round(0.85 * float(independent) + 0.3 * (1.0 - float(independent)), 3)
         verification: Dict[str, Any] = {}
         if getattr(self, "predictor", None) is not None:
             try:
                 verification = self.predictor.verify(
-                    tool, ok, outcome_score=float(independent) if independent is not None else None
+                    tool,
+                    ok,
+                    outcome_score=float(independent) if outcome["independent"] else None,
+                    source=str(outcome["basis"]),
                 )
             except Exception as exc:  # noqa: BLE001
                 log("verify failed:", repr(exc))
@@ -1433,18 +1441,22 @@ class LaapLifeform:
                 domain=domain,
                 outcome_score=score,
                 predicted_confidence=predicted,
-                is_success=bool(ok),
+                is_success=success,
             )
         except Exception as exc:  # noqa: BLE001
             log("self-model record (tool) failed:", repr(exc))
         gains: Dict[str, float] = {}
         try:
-            gains = self.drive.apply_outcome(bool(ok))
+            gains = self.drive.apply_outcome(success, basis=str(outcome["basis"]))
         except Exception as exc:  # noqa: BLE001
             log("drive outcome (tool) failed:", repr(exc))
         if getattr(self, "body", None) is not None and capability:
             try:
-                self.body.record_action(capability, success=bool(ok), error="" if ok else str(output)[:120])
+                error_text = ""
+                if not success:
+                    error_text = "; ".join(str(x) for x in (verdict.get("evidence") or []))[:180]
+                    error_text = error_text or str(output)[:120]
+                self.body.record_action(capability, success=success, error=error_text)
             except Exception as exc:  # noqa: BLE001
                 log("body record (tool) failed:", repr(exc))
         if verdict.get("agreed") is False:
@@ -1470,6 +1482,7 @@ class LaapLifeform:
             "tool": tool,
             "capability": capability,
             "score": score,
+            "outcome": outcome,
             "verdict": verdict,
             "prediction": verification,
             "need_gains": gains,
@@ -1789,8 +1802,17 @@ class LaapLifeform:
                 self._vault_store(text, "episode", importance=0.7)
         except Exception as exc:  # noqa: BLE001
             log("vault remember failed:", repr(exc))
+        growth_gain = 0.0
+        if kind in ("fact", "skill"):
+            # 只有写入新事实/技能这种真实学习事件才满足 growth
+            growth_gain = self._satisfy("growth", 0.05, quality=0.85)
         self._save()
-        return {"ok": True, "receipt": receipt, "state": self.state()}
+        return {
+            "ok": True,
+            "receipt": receipt,
+            "need_gains": {"growth": round(growth_gain, 4)} if growth_gain else {},
+            "state": self.state(),
+        }
 
     def reflect(self, output: str = "", success: bool = True, connection: bool = False) -> Dict[str, Any]:
         output = str(output or "")
@@ -1813,9 +1835,8 @@ class LaapLifeform:
             )
         except Exception:  # noqa: BLE001
             pass
-        if success:
-            self._satisfy("competence", 0.04, quality=0.8)
-        # 其余需求回写交给 drive.apply_outcome（唯一的反馈弧），不在这里重复加
+        # 需求回写交给 drive.apply_outcome（唯一的反馈弧）；reflect 的成功是自报，
+        # 因此按 self_report 降权，不再额外满足 competence。
         if connection:
             self._satisfy("relatedness", 0.1, quality=1.0)
         try:
@@ -1825,7 +1846,7 @@ class LaapLifeform:
         # ── 反馈弧：行动结果回写需求 / 归因 / 工作记忆 / 记忆巩固 ──
         outcome_gains: Dict[str, float] = {}
         try:
-            outcome_gains = self.drive.apply_outcome(success)
+            outcome_gains = self.drive.apply_outcome(success, basis="self_report")
         except Exception as exc:  # noqa: BLE001
             log("drive outcome failed:", repr(exc))
         try:
@@ -1887,7 +1908,9 @@ class LaapLifeform:
         # P3：定期把重复出现的话题巩固成语义事实（只在真重复时才记）
         if getattr(self, "cultivation", None) is not None:
             try:
-                self.cultivation.consolidate()
+                consolidated = self.cultivation.consolidate()
+                if int(consolidated.get("new_facts") or 0) > 0:
+                    self._satisfy("growth", 0.04, quality=0.8)
             except Exception as exc:  # noqa: BLE001
                 log("cultivation consolidate failed:", repr(exc))
         # P2：这一轮的行动结果喂回内核（psi 更新 / 世界模型 / 自我模型校准）
