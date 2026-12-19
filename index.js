@@ -911,6 +911,7 @@ export function apply(ctx, config) {
             lines.push(`未裁决信念冲突：${c.subject} ${c.predicate} = ${c.object}（先核实再采信）`)
           }
         }
+        if (state.agency?.line) lines.push(`我的自主行动：${String(state.agency.line).slice(0, 200)}`)
         // G5：显著性竞争的结果（为什么这一轮注意到这些）
         const ws = state.workspace ?? {}
         if (Array.isArray(ws.items) && ws.items.length) {
