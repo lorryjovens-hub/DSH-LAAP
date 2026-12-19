@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="license">
   <img src="https://img.shields.io/badge/python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="python">
   <img src="https://img.shields.io/badge/node-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="node">
-  <img src="https://img.shields.io/badge/version-0.12.0-brightgreen?style=flat-square" alt="version">
+  <img src="https://img.shields.io/badge/version-0.13.0-brightgreen?style=flat-square" alt="version">
 </p>
 
 **DSH-LAAP 是一个 DeepSeek Harness（DSH）的 Cordis Host 插件**：它把 LAAP（Living Agent Application Protocol，活体智能体协议）的认知内核接进 DSH 的 agent 循环，让模型在会话之间拥有**连续的内在状态**——会饿、会在意、会承诺、会记得自己做过什么、也会承认自己不确定。
@@ -194,6 +194,25 @@ v0.7 把「我会不会、我准不准」变成行动门槛：
 
 
 
+
+
+## 身体图式 v2（v0.13.0）
+
+- `sidecar/laap_body_v2.py`：`body/schema_v2.json`（`laap.body.v2`）——多身体注册
+  （当前 `dsh` 根身体 + phone/PC/机器人可注册）、感受器/效应器、权限/风险、
+  12 条既有神经 + 4 条 v2 固有神经（efference.copy/action.echo/nociception/interoception）。
+- 四感信号：外感受/内感受/本体感/伤害感受；最近动作的**事前预测 vs 实际结果**、
+  预期误差、能动感（agency）、匹配率；失败产生 nociception 反馈，意外结果产生
+  body.error 帧。
+- 与 sidecar 集成：`tool_verify` 写入动作反馈；`state.body_v2`、`self_packet`、
+  prompt 注入「我的身体图式」；`body_v2` op 支持 register_body/record_signal。
+- 与既有 `laap_body` 兼容；身份/关系/声音不因身体状态改变。
+
+```bash
+python sidecar/test_body_v2.py
+```
+
+细节见 [`docs/BODY-SCHEMA-V2.md`](docs/BODY-SCHEMA-V2.md)。
 
 ## 主体性内核 v1：Identity / Voice / Relationship（v0.12.0）
 

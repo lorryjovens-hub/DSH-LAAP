@@ -56,6 +56,7 @@ from laap_relationship import (RelationshipKernel, days_since, relationship_sinc
                                repair_bond_clock)
 from laap_identity_kernel import IdentityKernel
 from laap_voice import VoiceStore, check_style
+from laap_body_v2 import BodySchemaV2
 
 LOG_PREFIX = "[laap-sidecar]"
 
@@ -185,6 +186,7 @@ class LaapLifeform:
         self.identity_kernel = None
         self.voice = None
         self.relationship_kernel = None
+        self.body_v2 = None
         self.contract_log = None
         self.provenance = None
         try:
@@ -557,6 +559,11 @@ class LaapLifeform:
             self.voice = VoiceStore(self.state_dir / "voice" / "exemplars.jsonl")
         except Exception as exc:  # noqa: BLE001
             log("voice store init failed:", repr(exc))
+        try:
+            self.body_v2 = BodySchemaV2(self.state_dir / "body" / "schema_v2.json",
+                                        body_schema=getattr(self, "body", None))
+        except Exception as exc:  # noqa: BLE001
+            log("body schema v2 init failed:", repr(exc))
         cultivation_since = 0.0
         try:
             cstate = json.loads(
@@ -1244,6 +1251,7 @@ class LaapLifeform:
                 "commitments": state.get("commitments") or [],
                 "pending": drive.get("pending") if isinstance(drive, dict) else None,
                 "memory_field": state.get("memory_field") or {},
+                "body_v2": state.get("body_v2") or {},
                 "continuity": continuity,
                 "turns": state.get("turns"),
             },
@@ -1894,6 +1902,32 @@ class LaapLifeform:
                 self.body.record_action(capability, success=success, error=error_text)
             except Exception as exc:  # noqa: BLE001
                 log("body record (tool) failed:", repr(exc))
+        if getattr(self, "body_v2", None) is not None:
+            try:
+                token = self.body_v2.begin_action(
+                    tool or capability or "tool", expected_success=predicted,
+                    summary=str(args)[:120],
+                )
+                body_result = self.body_v2.finish_action(
+                    token["action_id"], success=success,
+                    error="" if success else str(output)[:160],
+                    note=f"tool={tool}",
+                )
+                if not success:
+                    self._frame(
+                        "body.nociception",
+                        f"工具 {tool or '未知'} 失败：伤害感受 "
+                        f"{(body_result.get('nociception') or {}).get('intensity', 0)}",
+                        source="body", salience=0.6,
+                    )
+                elif float(body_result.get("agency") or 0.0) < 0.5:
+                    self._frame(
+                        "body.error",
+                        f"工具 {tool or '未知'} 结果与预期不符（能动感 {body_result.get('agency')}）",
+                        source="body", salience=0.55,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                log("body v2 feedback failed:", repr(exc))
         if outcome.get("independent") and success and tool:
             # 只有独立核验通过的成功才沉淀为程序性技能，避免把工具自报当经验。
             try:
@@ -2813,6 +2847,8 @@ class LaapLifeform:
             "lifeline": getattr(self, "_lifeline", {}),
             "cultivation": self.cultivation.summary() if getattr(self, "cultivation", None) is not None else {},
             "body": self.body.summary() if getattr(self, "body", None) is not None else {},
+            "body_v2": (self.body_v2.summary()
+                        if getattr(self, "body_v2", None) is not None else {}),
             "kernel": self._kernel_view(),
             "kernels": self.kernels.snapshot() if getattr(self, "kernels", None) is not None else {},
             "bus": self.bus.summary() if getattr(self, "bus", None) is not None else {},
@@ -2905,6 +2941,31 @@ def dispatch(life: LaapLifeform, op: str, params: Dict[str, Any]) -> Any:
         }
     if op == "self_packet":
         return life.self_packet()
+    if op == "body_v2":
+        body2 = getattr(life, "body_v2", None)
+        if body2 is None:
+            return {"ok": False, "error": "body v2 unavailable"}
+        action = str(params.get("action") or "summary")
+        if action == "register_body":
+            caps = params.get("capabilities") if isinstance(params.get("capabilities"), list) else None
+            sensors = params.get("sensors") if isinstance(params.get("sensors"), list) else None
+            effectors = params.get("effectors") if isinstance(params.get("effectors"), list) else None
+            perms = params.get("permissions") if isinstance(params.get("permissions"), dict) else None
+            body2.register_body(
+                str(params.get("body_id") or ""), str(params.get("platform") or "unknown"),
+                capabilities=caps, sensors=sensors, effectors=effectors,
+                permissions=perms, risk=str(params.get("risk") or "host-authorized"),
+                online=bool(params.get("online", True)),
+            )
+        elif action == "record_signal":
+            body2.record_signal(
+                str(params.get("kind") or "interoception"),
+                float(params.get("intensity") or 0.5),
+                source=str(params.get("source") or ""),
+                body_id=str(params.get("body_id") or "dsh"),
+                note=str(params.get("note") or ""),
+            )
+        return {"ok": True, "body_v2": body2.summary(), "state": life.state()}
     if op == "perceive":
         return life.perceive(
             params.get("text", ""),
