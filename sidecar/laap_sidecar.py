@@ -62,6 +62,7 @@ from laap_dynamics import DynamicsEngine, metacognitive_gate
 from laap_redact import redact_sensitive
 from laap_narrative import NarrativeEngine
 from laap_beliefs import BeliefStore
+from laap_agency import AgencyEngine
 
 LOG_PREFIX = "[laap-sidecar]"
 
@@ -196,6 +197,7 @@ class LaapLifeform:
         self.dynamics = None
         self.narrative_engine = None
         self.beliefs = None
+        self.agency = None
         self.contract_log = None
         self.provenance = None
         try:
@@ -582,6 +584,74 @@ class LaapLifeform:
             log("nervous reflex failed:", name, repr(exc))
             return None
 
+    def _agency_tick(self, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        """Consider a self-chosen internal goal; adopt it when autonomy is starved."""
+        engine = getattr(self, "agency", None)
+        if engine is None:
+            return None
+        now = float(now if now is not None else time.time())
+        try:
+            for expired in engine.review(now=now):
+                cid = str(expired.get("commitment_id") or "")
+                if cid:
+                    for item in self.drive.open_commitments():
+                        if item.get("id") == cid:
+                            try:
+                                self.drive.close(cid, outcome="abandoned",
+                                                 note="self-goal expired", quality=0.3)
+                            except Exception:  # noqa: BLE001
+                                pass
+            deficits = self._need_deficits()
+            open_items = self.drive.open_commitments()
+            conflicts = (self.beliefs.unresolved_conflicts()
+                         if getattr(self, "beliefs", None) is not None else [])
+            pending = ""
+            try:
+                status = self.drive.status() or {}
+                pending_obj = status.get("pending") or {}
+                if isinstance(pending_obj, dict):
+                    pending = str(pending_obj.get("action") or "")
+            except Exception:  # noqa: BLE001
+                pass
+            goal = engine.consider(need_deficits=deficits, open_commitments=open_items,
+                                   conflicts=conflicts, pending=pending, now=now)
+            adopted = None
+            if goal and engine.should_self_adopt(goal, need_deficits=deficits,
+                                                 open_commitments=open_items, now=now):
+                due = now + float((engine.data.get("config") or {}).get("due_hours", 24.0)) * 3600
+                result = self.drive.commit(
+                    {"drive": "freedom", "need": "autonomy", "why": goal.get("why"),
+                     "action": goal.get("action")},
+                    summary=str(goal.get("title") or "自主目标")[:200], due=due,
+                )
+                commitment = result.get("commitment") if isinstance(result, dict) else None
+                if (isinstance(result, dict) and result.get("ok") and commitment
+                        and not result.get("duplicate")):
+                    adopted = engine.adopt(str(goal.get("id") or ""),
+                                           commitment_id=str(commitment.get("id") or ""),
+                                           due=due, now=now)
+                    self._frame("intention.commit",
+                                "自主动机：我接下自己的内部目标：" + str(goal.get("title") or ""),
+                                source="self", salience=0.65,
+                                meta={"agency_goal": goal.get("id"),
+                                      "commitment_id": commitment.get("id"),
+                                      "origin": "self"})
+                    self._ns_chain("commit", detail=str(goal.get("title") or "")[:80])
+                    try:
+                        if getattr(self, "relationship_kernel", None) is not None:
+                            self.relationship_kernel.add_event(
+                                "promise", "约定：" + str(goal.get("title") or ""),
+                                source="self",
+                                meta={"commitment_id": commitment.get("id"),
+                                      "origin": "self"})
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self._save(force=True)
+            return {"goal": goal, "adopted": adopted}
+        except Exception as exc:  # noqa: BLE001
+            log("agency tick failed:", repr(exc))
+            return None
+
     def _run_dynamics(self, text: str, role: str, valence: float,
                       salience: float) -> Optional[Dict[str, Any]]:
         """Run one global-workspace/attention cycle and feed top memories to WM."""
@@ -660,6 +730,10 @@ class LaapLifeform:
             self.beliefs = BeliefStore(self.state_dir / "beliefs.json")
         except Exception as exc:  # noqa: BLE001
             log("belief store init failed:", repr(exc))
+        try:
+            self.agency = AgencyEngine(self.state_dir / "agency.json")
+        except Exception as exc:  # noqa: BLE001
+            log("agency engine init failed:", repr(exc))
         cultivation_since = 0.0
         try:
             cstate = json.loads(
@@ -732,6 +806,7 @@ class LaapLifeform:
                     source="self", salience=0.35, meta={"gap_hours": round(gap_hours, 2)},
                 )
             days = days_since(self.relationship_since)
+            self._agency_tick(now=time.time())
             open_items = []
             try:
                 open_items = self.drive.open_commitments() or []
@@ -1370,6 +1445,14 @@ class LaapLifeform:
             lines.append("身份核对告警：" + "；".join(str(x) for x in identity["mismatch"]))
         if relation_summary.get("line"):
             lines.append("我和你的关系：" + str(relation_summary.get("line"))[:140])
+        agency_line = ""
+        try:
+            if getattr(self, "agency", None) is not None:
+                agency_line = str((self.agency.summary() or {}).get("line") or "")
+                if agency_line:
+                    lines.append("我的自主行动：" + agency_line[:180])
+        except Exception:  # noqa: BLE001
+            agency_line = ""
         narrative_line = ""
         try:
             if getattr(self, "narrative_engine", None) is not None:
@@ -1436,6 +1519,10 @@ class LaapLifeform:
                 "beliefs": {
                     key: (state.get("beliefs") or {}).get(key)
                     for key in ("line", "active", "conflict")
+                },
+                "agency": {
+                    key: (state.get("agency") or {}).get(key)
+                    for key in ("line", "goals", "counts")
                 },
                 "continuity": continuity,
                 "turns": state.get("turns"),
@@ -1856,6 +1943,18 @@ class LaapLifeform:
                                  f"{item.get('object')}（与其它来源不一致）"),
                         "base": 0.8,
                         "why": "未裁决信念冲突",
+                    })
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if getattr(self, "agency", None) is not None:
+                current = (self.agency.summary() or {}).get("current") or {}
+                if current:
+                    cands.append({
+                        "id": f"self_goal:{current.get('id')}",
+                        "kind": "self_goal",
+                        "text": f"自主目标：{current.get('title')}：{str(current.get('action'))[:80]}",
+                        "base": 0.82, "why": "我自己选择的目标",
                     })
         except Exception:  # noqa: BLE001
             pass
@@ -2697,6 +2796,7 @@ class LaapLifeform:
         self._ns_chain("reflect", detail=(output or "")[:80],
                        payload={"success": bool(success)})
         self._refresh_narrative()
+        self._agency_tick()
         return {
             "ok": True,
             "reflection": reflection,
@@ -2901,6 +3001,17 @@ class LaapLifeform:
             self._frame("intention.close", f"承诺{outcome}：{note or commitment_id}",
                         source="self", salience=0.6,
                         meta={"commitment_id": commitment_id, "outcome": outcome})
+            try:
+                if getattr(self, "agency", None) is not None:
+                    goal = self.agency.on_commitment_closed(
+                        commitment_id, outcome=outcome, note=note)
+                    if goal:
+                        self._frame("intention.close",
+                                    f"自主目标{goal.get('status')}：{goal.get('title')}",
+                                    source="self", salience=0.6,
+                                    meta={"agency_goal": goal.get("id")})
+            except Exception as exc:  # noqa: BLE001
+                log("agency close linkage failed:", repr(exc))
             try:
                 if getattr(self, "relationship_kernel", None) is not None:
                     kind = {"done": "promise_kept", "abandoned": "promise_dropped"}.get(
@@ -3116,6 +3227,8 @@ class LaapLifeform:
                                  if getattr(self, "narrative_engine", None) is not None else {}),
             "beliefs": (self.beliefs.summary()
                         if getattr(self, "beliefs", None) is not None else {}),
+            "agency": (self.agency.summary()
+                       if getattr(self, "agency", None) is not None else {}),
             "kernel": self._kernel_view(),
             "kernels": self.kernels.snapshot() if getattr(self, "kernels", None) is not None else {},
             "bus": self.bus.summary() if getattr(self, "bus", None) is not None else {},
@@ -3281,6 +3394,22 @@ def dispatch(life: LaapLifeform, op: str, params: Dict[str, Any]) -> Any:
         elif action == "conflicts":
             result = store.unresolved_conflicts()
         return {"ok": True, "result": result, "beliefs": store.summary(),
+                "state": life.state()}
+    if op == "agency":
+        engine = getattr(life, "agency", None)
+        if engine is None:
+            return {"ok": False, "error": "agency engine unavailable"}
+        action = str(params.get("action") or "summary")
+        result: Any = None
+        if action == "tick":
+            result = life._agency_tick()  # noqa: SLF001
+        elif action == "veto":
+            goal_id = str(params.get("goal_id") or "")
+            if not goal_id:
+                current = (engine.summary().get("current") or {})
+                goal_id = str(current.get("id") or "")
+            result = engine.veto(goal_id, reason=str(params.get("reason") or ""))
+        return {"ok": True, "result": result, "agency": engine.summary(),
                 "state": life.state()}
     if op == "self_packet":
         return life.self_packet()

@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="license">
   <img src="https://img.shields.io/badge/python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="python">
   <img src="https://img.shields.io/badge/node-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="node">
-  <img src="https://img.shields.io/badge/version-0.19.0-brightgreen?style=flat-square" alt="version">
+  <img src="https://img.shields.io/badge/version-0.20.0-brightgreen?style=flat-square" alt="version">
 </p>
 
 **DSH-LAAP 是一个 DeepSeek Harness（DSH）的 Cordis Host 插件**：它把 LAAP（Living Agent Application Protocol，活体智能体协议）的认知内核接进 DSH 的 agent 循环，让模型在会话之间拥有**连续的内在状态**——会饿、会在意、会承诺、会记得自己做过什么、也会承认自己不确定。
@@ -201,6 +201,23 @@ v0.7 把「我会不会、我准不准」变成行动门槛：
 
 
 
+
+
+## 自主性引擎：主观能动性闭环（v0.20.0）
+
+- `sidecar/laap_agency.py`（`laap.agency.v1`）：内核不再只是等待指令——
+  - 从信念冲突、未完成承诺、需求缺口生成 `self_audit / follow_up / self_choice`
+    候选，按 `value*0.6 + need_gain*0.25 + feasibility*0.1` 选择并记录被拒备选
+    （decision log）；
+  - 当 autonomy 缺口 ≥0.35、冷却 6h 已过、无 active 目标/无 open freedom 承诺时，
+    有限自采纳**内部目标**（绝不自动执行外部副作用），通过普通 DriveEngine 承诺
+    链接；小而自选给 0.03 自主满足，完成/关闭才给完整满足；
+  - `close_commitment` 自动完成/放弃对应自目标；超时（默认 24h）过期并放弃承诺；
+    支持 `agency` op（summary/tick/veto）；boot/reflect 自动 consider/review。
+  - 暴露于 prompt「我的自主行动」/`state.agency`/`self_packet`，自目标进入动态
+    系统候选。
+- 测试 `test_agency.py`（选择/备选、采纳门槛、冷却、完成闭环、过期、否决）；
+  文档 [`docs/AGENCY.md`](docs/AGENCY.md)。
 
 ## Vault 口令感知密钥清洗与弱口令告警（v0.19.0）
 
