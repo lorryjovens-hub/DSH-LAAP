@@ -51,8 +51,11 @@ def test_goal_generation_decision_and_lifecycle():
         active_line = engine.summary(now=now)["line"]
         assert "自己推进" in active_line and "cm-1" in active_line
         # commitment closure updates goal
-        linked = engine.on_commitment_closed("cm-1", "done", "完成")
+        linked = engine.on_commitment_closed(
+            "cm-1", "done", "完成",
+            evidence={"level": "independent", "detail": "unit test evidence"})
         assert linked and linked["status"] == "done"
+        assert linked["verification"]["level"] == "independent"
         assert engine.summary(now=now)["counts"].get("done") == 1
         # cooldown prevents immediate second adoption; after 7h allowed; expiry reviewed
         second = engine.consider(need_deficits={"autonomy": 0.7, "growth": 0.4},
@@ -129,9 +132,81 @@ def test_sidecar_self_adoption_and_completion():
         for item in second:
             assert item.get("ok") is True, item
         agency2 = second[2]["data"]["agency"]
-        assert agency2["counts"].get("done", 0) >= 1, agency2
+        assert (agency2["counts"].get("done", 0)
+                + agency2["counts"].get("done_unverified", 0)) >= 1, agency2
         st = second[1]["data"]
-        assert st["agency"]["line"] == "" or "自己推进" not in st["agency"]["line"]
+        assert "自己推进" not in st["agency"]["line"]
+    finally:
+        shutil.rmtree(state, ignore_errors=True)
+
+
+def test_evidence_levels():
+    root = Path(tempfile.mkdtemp(prefix="laap-agency-evidence-"))
+    try:
+        engine = AgencyEngine(root / "agency.json")
+        now = 1_800_000_000.0
+        goal = engine.consider(need_deficits={"autonomy": 0.8}, conflicts=[],
+                               open_commitments=[], now=now)
+        engine.adopt(goal["id"], commitment_id="cm-weak", due=now + 100, now=now)
+        weak = engine.on_commitment_closed("cm-weak", "done", "我说完成了")
+        assert weak and weak["status"] == "done_unverified", weak
+        assert weak["verification"]["level"] == "self_report"
+        later = now + 7 * 3600
+        second = engine.consider(need_deficits={"autonomy": 0.8}, conflicts=[],
+                                 open_commitments=[], now=later)
+        engine.adopt(second["id"], commitment_id="cm-strong", due=later + 100, now=later)
+        strong = engine.on_commitment_closed(
+            "cm-strong", "done", "工具独立核验",
+            evidence={"level": "independent", "detail": "action.result independent"})
+        assert strong and strong["status"] == "done"
+        assert strong["verification"]["level"] == "independent"
+        assert engine.summary(now=later + 1)["counts"].get("done_unverified") == 1
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_sidecar_independent_evidence_self_audit():
+    state = Path(tempfile.mkdtemp(prefix="laap-agency-evidence-sidecar-"))
+    try:
+        first, code, err = _run_session(state, [
+            {"id": 1, "op": "remember", "params": {"text": "用户生日是1月1日", "kind": "fact",
+                                                  "subject": "用户", "predicate": "生日",
+                                                  "object": "1月1日", "source": "user_said"}},
+            {"id": 2, "op": "beliefs", "params": {"action": "assert", "subject": "用户",
+                                                  "predicate": "生日", "object": "2月2日",
+                                                  "source": "self_inferred"}},
+            {"id": 3, "op": "advance", "params": {"hours": 72}},
+            {"id": 4, "op": "agency", "params": {"action": "tick"}},
+            {"id": 5, "op": "state"},
+            {"id": 6, "op": "shutdown"},
+        ])
+        assert code == 0, err
+        for item in first:
+            assert item.get("ok") is True, item
+        agency = first[4]["data"]["agency"]
+        current = agency["current"]
+        assert current and current["status"] == "active", agency
+        assert current["kind"] == "self_audit", current
+        cid = current["commitment_id"]
+        assert cid
+        second, code2, err2 = _run_session(state, [
+            {"id": 1, "op": "beliefs", "params": {"action": "retract", "subject": "用户",
+                                                  "predicate": "生日", "object": "2月2日",
+                                                  "reason": "弱来源冲突已撤回"}},
+            {"id": 2, "op": "close", "params": {"id": cid, "outcome": "done",
+                                                "note": "核对并撤回弱来源冲突"}},
+            {"id": 3, "op": "state"},
+            {"id": 4, "op": "shutdown"},
+        ])
+        assert code2 == 0, err2
+        for item in second:
+            assert item.get("ok") is True, item
+        data = json.loads((state / "agency.json").read_text(encoding="utf-8"))
+        goal = next(g for g in data["goals"] if g.get("commitment_id") == cid)
+        assert goal["status"] == "done", goal
+        assert goal["verification"]["level"] == "independent", goal
+        assert "conflicts 1->0" in goal["verification"]["detail"]
+        assert second[2]["data"]["beliefs"]["conflict"] == 0
     finally:
         shutil.rmtree(state, ignore_errors=True)
 
@@ -141,6 +216,10 @@ def main():
     print("test_goal_generation_decision_and_lifecycle PASS")
     test_sidecar_self_adoption_and_completion()
     print("test_sidecar_self_adoption_and_completion PASS")
+    test_evidence_levels()
+    print("test_evidence_levels PASS")
+    test_sidecar_independent_evidence_self_audit()
+    print("test_sidecar_independent_evidence_self_audit PASS")
     print("test_agency PASS")
 
 

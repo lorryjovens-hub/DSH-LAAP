@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="license">
   <img src="https://img.shields.io/badge/python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="python">
   <img src="https://img.shields.io/badge/node-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="node">
-  <img src="https://img.shields.io/badge/version-0.20.0-brightgreen?style=flat-square" alt="version">
+  <img src="https://img.shields.io/badge/version-0.21.0-brightgreen?style=flat-square" alt="version">
 </p>
 
 **DSH-LAAP 是一个 DeepSeek Harness（DSH）的 Cordis Host 插件**：它把 LAAP（Living Agent Application Protocol，活体智能体协议）的认知内核接进 DSH 的 agent 循环，让模型在会话之间拥有**连续的内在状态**——会饿、会在意、会承诺、会记得自己做过什么、也会承认自己不确定。
@@ -202,6 +202,20 @@ v0.7 把「我会不会、我准不准」变成行动门槛：
 
 
 
+
+
+## 自主目标证据分级与提案更新（v0.21.0）
+
+- 自主目标完成证据分级：`independent`（self_audit 的信念冲突较采纳时减少，或采纳后
+  出现独立核验的 action.result）；无独立证据 → `done_unverified`，承诺关闭质量降为
+  0.3，不再按“自说完成”给完整自主满足；abandoned 同样降质量。
+- 新证据可改变提案：proposed 目标在信念冲突等新信息出现时重新打分，若最优候选
+  变化则旧提案标 `replaced`，不阻塞更重要的 self_audit；active 目标不被打断。
+- `agency` summary 增加 `recent_goals` 与 `verification`；无当前目标时行文提示
+  最近目标是否独立核验完成。
+- 测试 `test_agency.py` 扩展：证据分级、无证据完成降级、self_audit 在冲突撤回后
+  用 `conflicts 1->0` 独立证据关闭、旧提案被新冲突替换。
+- 全量 `scripts/check_all.py` 通过。
 
 ## 自主性引擎：主观能动性闭环（v0.20.0）
 

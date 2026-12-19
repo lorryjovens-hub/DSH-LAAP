@@ -93,7 +93,7 @@ class AgencyEngine:
         now = float(now if now is not None else time.time())
         self.review(now=now)
         current = self._current()
-        if current is not None:
+        if current is not None and current.get("status") == "active":
             return current
         deficits = {str(k): _clamp(v) for k, v in (need_deficits or {}).items()}
         conflicts = conflicts or []
@@ -146,11 +146,20 @@ class AgencyEngine:
             feasibility = 0.8
             score = 0.60 * value + 0.25 * need_gain + 0.10 * feasibility \
                 - (0.0 if item.get("risk") == "internal" else 0.3)
+            if item.get("kind") == "self_audit":
+                score += 0.10  # unresolved contradictory beliefs are integrity-critical
             scored.append((round(score, 4), item))
         scored.sort(key=lambda pair: -pair[0])
         if not scored:
             return None
         chosen_score, chosen = scored[0]
+        if current is not None and current.get("status") == "proposed":
+            if (current.get("kind") == chosen["kind"]
+                    and current.get("title") == chosen["title"]):
+                return current
+            current["status"] = "replaced"
+            current["closed_at"] = round(now, 3)
+            current["evidence"] = "new evidence changed ranking"
         goal = {
             "id": _goal_id(now, len(self.data["goals"]) + 1),
             "kind": chosen["kind"], "title": chosen["title"],
@@ -161,6 +170,7 @@ class AgencyEngine:
             "created_at": round(now, 3), "adopted_at": 0.0,
             "due_at": 0.0, "closed_at": 0.0,
             "commitment_id": "", "evidence": "",
+            "baseline_conflicts": len(conflicts),
         }
         self.data["goals"].append(goal)
         self.data["goals"] = self.data["goals"][-50:]
@@ -226,17 +236,35 @@ class AgencyEngine:
         return goal
 
     def on_commitment_closed(self, commitment_id: str, outcome: str = "done",
-                             note: str = "") -> Optional[Dict[str, Any]]:
+                             note: str = "",
+                             evidence: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
         goal = next((g for g in self.data["goals"]
                      if g.get("commitment_id") == str(commitment_id or "")
-                     and g.get("status") == "active"), None)
+                     and g.get("status") in ("active", "done", "done_unverified")), None)
         if goal is None:
             return None
-        goal["status"] = "done" if outcome != "abandoned" else "abandoned"
+        now = round(time.time(), 3)
+        if outcome == "abandoned":
+            goal["status"] = "abandoned"
+            verification = {"level": "abandoned", "detail": str(note or outcome)[:200]}
+        else:
+            ev = evidence if isinstance(evidence, dict) else {}
+            level = str(ev.get("level") or "self_report")
+            if level not in ("independent", "user_confirmed", "self_report"):
+                level = "self_report"
+            goal["status"] = "done" if level in ("independent", "user_confirmed") else "done_unverified"
+            verification = {"level": level, "detail": str(ev.get("detail") or note or "")[:200],
+                            "at": now}
+        goal["verification"] = verification
         goal["closed_at"] = round(time.time(), 3)
         goal["evidence"] = str(note or outcome)[:160]
         self._save()
         return goal
+
+    def find_by_commitment(self, commitment_id: str) -> Optional[Dict[str, Any]]:
+        return next((g for g in self.data["goals"]
+                     if g.get("commitment_id") == str(commitment_id or "")
+                     and g.get("status") in ("active", "done", "done_unverified")), None)
 
     def review(self, now: Optional[float] = None) -> List[Dict[str, Any]]:
         now = float(now if now is not None else time.time())
@@ -274,6 +302,13 @@ class AgencyEngine:
                     f"承诺 {active.get('commitment_id') or '—'}")
         elif proposed:
             line = f"我有一个自主提案：{proposed.get('title')}（{str(proposed.get('action'))[:60]}）"
+        latest = self.data["goals"][-1] if self.data["goals"] else None
+        if not line and latest and latest.get("status") in ("done_unverified", "done", "abandoned", "expired"):
+            label = {
+                "done": "已独立核验完成", "done_unverified": "完成但未独立核验",
+                "abandoned": "已放弃", "expired": "已过期",
+            }.get(str(latest.get("status")), str(latest.get("status")))
+            line = f"最近自主目标{label}：{latest.get('title')}"
         recent_decisions = self.data["decisions"][-3:]
         return {
             "available": True, "schema": SCHEMA, "goals": len(self.data["goals"]),
@@ -284,5 +319,10 @@ class AgencyEngine:
             } if current else None,
             "line": line, "decisions": len(self.data["decisions"]),
             "recent_decisions": recent_decisions,
+            "recent_goals": [
+                {"id": g.get("id"), "title": g.get("title"), "status": g.get("status"),
+                 "verification": g.get("verification")}
+                for g in self.data["goals"][-3:]
+            ],
             "config": dict(self.data.get("config") or {}), "error": self.error,
         }

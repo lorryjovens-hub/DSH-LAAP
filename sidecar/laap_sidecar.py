@@ -652,6 +652,33 @@ class LaapLifeform:
             log("agency tick failed:", repr(exc))
             return None
 
+    def _agency_evidence(self, goal: Dict[str, Any], outcome: str) -> Dict[str, Any]:
+        """Classify completion evidence for a self-chosen goal."""
+        if outcome != "done":
+            return {"level": "abandoned", "detail": str(outcome)}
+        try:
+            if (goal.get("kind") == "self_audit"
+                    and getattr(self, "beliefs", None) is not None):
+                current = len(self.beliefs.unresolved_conflicts())
+                baseline = int(goal.get("baseline_conflicts") or 0)
+                if current < baseline:
+                    return {"level": "independent",
+                            "detail": f"belief conflicts {baseline}->{current}"}
+            adopted = float(goal.get("adopted_at") or 0.0)
+            journal = getattr(self, "stream", None)
+            if journal is not None and adopted > 0:
+                for frame in journal.recent(limit=100):
+                    if float(frame.get("ts") or 0.0) < adopted:
+                        continue
+                    if frame.get("kind") == "action.result":
+                        meta = frame.get("meta") if isinstance(frame.get("meta"), dict) else {}
+                        if meta.get("independent"):
+                            return {"level": "independent",
+                                    "detail": "independent action result after adoption"}
+        except Exception:  # noqa: BLE001
+            pass
+        return {"level": "self_report", "detail": "no independent evidence after adoption"}
+
     def _run_dynamics(self, text: str, role: str, valence: float,
                       salience: float) -> Optional[Dict[str, Any]]:
         """Run one global-workspace/attention cycle and feed top memories to WM."""
@@ -2996,18 +3023,36 @@ class LaapLifeform:
         return {"ok": True, "receipt": "记下了这个承诺", **result, "state": self.state()}
 
     def close_commitment(self, commitment_id: str, outcome: str = "done", note: str = "") -> Dict[str, Any]:
-        result = self.drive.close(commitment_id, outcome=outcome, note=note)
+        agency_goal = None
+        evidence = None
+        close_quality = 0.8
+        try:
+            if getattr(self, "agency", None) is not None:
+                agency_goal = self.agency.find_by_commitment(commitment_id)
+                if agency_goal is not None:
+                    evidence = self._agency_evidence(agency_goal, outcome)
+                    if outcome == "done":
+                        close_quality = {"independent": 0.9, "user_confirmed": 0.65}.get(
+                            str(evidence.get("level")), 0.3)
+                    else:
+                        close_quality = 0.3
+        except Exception as exc:  # noqa: BLE001
+            log("agency evidence check failed:", repr(exc))
+        result = self.drive.close(commitment_id, outcome=outcome, note=note,
+                                  quality=close_quality)
         if result.get("ok") and not result.get("already_closed"):
             self._frame("intention.close", f"承诺{outcome}：{note or commitment_id}",
                         source="self", salience=0.6,
-                        meta={"commitment_id": commitment_id, "outcome": outcome})
+                        meta={"commitment_id": commitment_id, "outcome": outcome,
+                              "verification": evidence})
             try:
                 if getattr(self, "agency", None) is not None:
                     goal = self.agency.on_commitment_closed(
-                        commitment_id, outcome=outcome, note=note)
+                        commitment_id, outcome=outcome, note=note, evidence=evidence)
                     if goal:
                         self._frame("intention.close",
-                                    f"自主目标{goal.get('status')}：{goal.get('title')}",
+                                    f"自主目标{goal.get('status')}：{goal.get('title')}（"
+                                    f"{(goal.get('verification') or {}).get('level', '—')}）",
                                     source="self", salience=0.6,
                                     meta={"agency_goal": goal.get("id")})
             except Exception as exc:  # noqa: BLE001

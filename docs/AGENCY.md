@@ -37,6 +37,20 @@
 - 自主目标与承诺作为动态系统候选；`self_goal` 可进入注意竞争。
 - boot：自目标承诺进入未完成承诺计数/醒来行。
 
+## 完成证据分级（v0.21.0）
+
+自目标完成不再只信一句“做完了”：
+
+- **independent**：`self_audit` 目标达到采纳后，未裁决信念冲突数量比采纳时减少
+  （`baseline_conflicts → current`）；或其他自目标在采纳之后出现一条
+  `action.result` 且 `meta.independent=true` 的独立核验工具结果；
+- **user_confirmed**：引擎保留该级别，当前 sidecar 尚未自动产生；
+- **self_report**：没有独立证据，关闭时目标记为 `done_unverified`，
+  DriveEngine 关闭质量降为 0.3（自主满足按质量缩放），而非完整奖励；
+- `abandoned` 目标关闭质量 0.3 且状态 abandoned。
+- proposed 目标在同阶段出现新证据（例如新信念冲突）时会重新打分，若最优候选
+  改变则旧提案标为 `replaced` 并新建提案（active 目标不被打断）。
+
 ## 与既有架构的关系
 
 - 需求/驱动（PSI、DriveEngine）提供动机与承诺闭环；
@@ -47,8 +61,9 @@
 ## 诚实边界
 
 - 自采纳的是**内部目标**（审计、核验、整理、复盘），不会不打招呼执行外部工具；
-- 目标完成目前由 `close_commitment` 的 outcome 决定，尚未强制独立核验证据；
-  未来要接入 ground_truth/工具证据，防止“自说完成了”刷自主满足；
+- 目标完成证据已分级：无独立证据的完成标 `done_unverified` 且满足质量降为
+  0.3；但“独立”目前只覆盖信念冲突减少或 action.result.independent，仍是有限
+  证据类型，未来要接入更完整的 ground_truth/工具证据；
 - 选择打分是透明规则，不是学习出来的价值函数；长期收益/内耗成本尚未建模；
 - 它是功能意义上的主观能动性（self-authored goal + ownership + follow-through），
   不是现象学意义上的自由意志或意识声明。
@@ -57,4 +72,5 @@
 
 `python sidecar/test_agency.py`：候选选择与备选记录、重复不刷目标、采纳门槛
 （低自主缺口/已有 freedom 承诺拒绝）、冷却、采纳、承诺关闭联动、过期、否决、
-持久化，以及 sidecar `advance→agency tick` 自采纳与 `close` 完成闭环。
+持久化、证据分级（independent/self_report），以及 sidecar `advance→agency tick`
+自采纳、`close` 完成闭环、信念冲突撤回后 self_audit 以独立证据完成。
