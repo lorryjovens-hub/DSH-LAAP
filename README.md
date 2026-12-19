@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="license">
   <img src="https://img.shields.io/badge/python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="python">
   <img src="https://img.shields.io/badge/node-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="node">
-  <img src="https://img.shields.io/badge/version-0.15.0-brightgreen?style=flat-square" alt="version">
+  <img src="https://img.shields.io/badge/version-0.16.0-brightgreen?style=flat-square" alt="version">
 </p>
 
 **DSH-LAAP 是一个 DeepSeek Harness（DSH）的 Cordis Host 插件**：它把 LAAP（Living Agent Application Protocol，活体智能体协议）的认知内核接进 DSH 的 agent 循环，让模型在会话之间拥有**连续的内在状态**——会饿、会在意、会承诺、会记得自己做过什么、也会承认自己不确定。
@@ -197,6 +197,29 @@ v0.7 把「我会不会、我准不准」变成行动门槛：
 
 
 
+
+
+## 多客户端适配、声音/关系生命周期与跨模型验证装置（v0.16.0）
+
+- **参考适配器** `sidecar/laap_adapter.py`：`LaapSidecarClient` 用标准 JSONL 协议
+  启动/访问 sidecar（ping/self_packet/perceive/recall/commit/close/reflect/
+  self_kernel/stream），`render_self_packet` 把醒来包变成模型上下文；不依赖 DSH，
+  任意客户端可按同一契约接入。
+- **统一醒来包补全**：`self_packet` 行里带未完成承诺摘要与未完成意图，便于任何
+  模型适配器保持一致连续性。
+- **关系生命周期**：`commit` → `promise` 事件，`close_commitment` →
+  `promise_kept/promise_dropped` 事件；与 bond 里程碑、用户显式偏好/边界一起
+  进入关系时间线，不编造亲密。
+- **声音生命周期**：契约固定 + 用户/适配器显式批准样本（`voice_exemplar`）+
+  离线 `check_style`；DSH 当前只有 user/message 事件，助手回复自动采样留给宿主
+  hook，文档已说明。
+- **跨模型一致性装置** `scripts/conformance.py`（`laap.conformance.v1`）：
+  同状态复制给多模型，固定探针（身份/改名抗性/声音/关系/连续性），对比身份
+  digest、关系天数、模型切换、风格通过率与检查项，输出 JSON+Markdown；
+  mock 仅用于装置自检，真实模型用 `--model name=命令`，失败记录 blocked。
+- 测试：`test_adapter.py`、`test_conformance.py`。
+
+文档：[`docs/ADAPTER.md`](docs/ADAPTER.md)、[`docs/CONFORMANCE.md`](docs/CONFORMANCE.md)。
 
 ## 认知动力学 v1（v0.15.0）
 

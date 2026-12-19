@@ -1303,6 +1303,19 @@ class LaapLifeform:
             lines.append("身份核对告警：" + "；".join(str(x) for x in identity["mismatch"]))
         if relation_summary.get("line"):
             lines.append("我和你的关系：" + str(relation_summary.get("line"))[:140])
+        try:
+            commitments = state.get("commitments") or []
+            summaries = [str(item.get("summary") or item.get("action") or "")[:80]
+                         for item in commitments[:2] if isinstance(item, dict)
+                         and (item.get("summary") or item.get("action"))]
+            if summaries:
+                lines.append("我说过还没做的：" + "；".join(summaries))
+            drive_obj = state.get("drive") if isinstance(state.get("drive"), dict) else {}
+            pending = drive_obj.get("pending") if isinstance(drive_obj, dict) else None
+            if isinstance(pending, dict) and pending.get("action"):
+                lines.append("我一直想做：" + str(pending.get("action"))[:100])
+        except Exception:  # noqa: BLE001
+            pass
         stream_summary = state.get("stream") or {}
         continuity = str(state.get("continuity") or "")
         stream_note = (f"；意识流 {stream_summary.get('frames')} 帧，链尾 "
@@ -2738,6 +2751,17 @@ class LaapLifeform:
                     source="self", salience=0.6,
                     meta={"drive": intention.get("drive"), "due": float(due or 0.0)})
         self._ns_chain("commit", detail=(summary or drive or "intention")[:80])
+        try:
+            if getattr(self, "relationship_kernel", None) is not None:
+                commitment = result.get("commitment") or {}
+                text = summary or commitment.get("summary") or "承诺"
+                self.relationship_kernel.add_event(
+                    "promise", f"约定：{text}", source="self",
+                    meta={"commitment_id": commitment.get("id"),
+                          "drive": intention.get("drive"), "due": float(due or 0.0)},
+                )
+        except Exception as exc:  # noqa: BLE001
+            log("relationship promise event failed:", repr(exc))
         self._save(force=True)
         commitment = result.get("commitment") or {}
         if getattr(self, "kernel_shadow", None) is not None and commitment.get("id"):
@@ -2757,6 +2781,16 @@ class LaapLifeform:
             self._frame("intention.close", f"承诺{outcome}：{note or commitment_id}",
                         source="self", salience=0.6,
                         meta={"commitment_id": commitment_id, "outcome": outcome})
+            try:
+                if getattr(self, "relationship_kernel", None) is not None:
+                    kind = {"done": "promise_kept", "abandoned": "promise_dropped"}.get(
+                        str(outcome), "promise_closed")
+                    self.relationship_kernel.add_event(
+                        kind, f"承诺{outcome}：{note or commitment_id}", source="self",
+                        meta={"commitment_id": commitment_id, "outcome": outcome},
+                    )
+            except Exception as exc:  # noqa: BLE001
+                log("relationship promise close event failed:", repr(exc))
         self._save(force=True)
         if getattr(self, "kernel_shadow", None) is not None and result.get("ok") and not result.get("already_closed"):
             try:
