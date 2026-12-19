@@ -51,6 +51,8 @@ from laap_provenance import ProvenanceStore
 from laap_memory_quality import (LexicalMemoryIndex, cleanup_engines, contains_junk_marker,
                                  merge_recall)
 from laap_memory_field import MemoryField, need_tags_from_text
+from laap_stream import ConsciousStreamJournal
+from laap_relationship import days_since, relationship_since, repair_bond_clock
 
 LOG_PREFIX = "[laap-sidecar]"
 
@@ -164,12 +166,19 @@ class LaapLifeform:
         vault_path: str = "",
         vault_passphrase: str = "",
         identity_agent: str = "",
+        model_id: str = "",
+        session_id: str = "",
     ):
         self.eng = load_engines(laap_root)
         self.laap_root = laap_root
         self.state_dir = state_dir
         self.state_file = state_dir / "lifeform.json"
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.model_id = str(model_id or "")
+        self.session_id = str(session_id or "")
+        self.stream = None
+        self.boot_packet: Dict[str, Any] = {}
+        self.relationship_since = 0.0
         self.contract_log = None
         self.provenance = None
         try:
@@ -281,6 +290,7 @@ class LaapLifeform:
         except Exception as exc:  # noqa: BLE001
             log("kernel registry init failed:", repr(exc))
 
+        self._init_continuity_layer()
         log(f"ready persona={self.persona.get('name')} state={self.state_file}")
 
     # ── encrypted vault (laap-client-core laap_memory) ─────────────────
@@ -504,6 +514,139 @@ class LaapLifeform:
         except Exception as exc:  # noqa: BLE001
             log("memory field observe failed:", repr(exc))
             return None
+
+    def _frame(self, kind: str, content: str, *, source: str = "self",
+               salience: float = 0.5, meta: Optional[Dict[str, Any]] = None):
+        journal = getattr(self, "stream", None)
+        if journal is None:
+            return None
+        try:
+            state = self.psi._state  # noqa: SLF001
+            affect = {
+                "valence": round(float(getattr(state, "valence", 0.0) or 0.0), 3),
+                "arousal": round(self._arousal(), 3),
+                "emotion": self._emotion(),
+            }
+            return journal.append(
+                kind, content, affect=affect, needs=self._needs(),
+                attention=self._attention(), self_presence=self._self_presence(),
+                salience=salience, source=source, model_id=self.model_id,
+                session_id=self.session_id, meta=meta or {},
+            )
+        except Exception as exc:  # noqa: BLE001
+            log("stream frame failed:", kind, repr(exc))
+            return None
+
+    def _init_continuity_layer(self) -> None:
+        """Repair the relationship clock and run the boot ritual on the stream."""
+        persisted = self.persisted or {}
+        cultivation_since = 0.0
+        try:
+            cstate = json.loads(
+                (self.state_dir / "cultivation" / "state.json").read_text(encoding="utf-8")
+            )
+            cultivation_since = float(cstate.get("first_seen_epoch") or 0.0)
+        except Exception:  # noqa: BLE001
+            pass
+        bond_mod = getattr(getattr(self, "bond", None), "bond_mod", None)
+        bond_first = ""
+        if bond_mod is not None:
+            try:
+                bond = bond_mod.load_bond() or {}
+                bond_first = str(bond.get("first_seen") or "")
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            self.relationship_since = relationship_since(
+                persisted=float(persisted.get("relationship_since") or 0.0),
+                cultivation=cultivation_since, bond_first_seen=bond_first,
+            )
+        except Exception:  # noqa: BLE001
+            self.relationship_since = time.time()
+        if bond_mod is not None:
+            try:
+                repair = repair_bond_clock(bond_mod, self.relationship_since)
+                if repair.get("repaired") or repair.get("initialized"):
+                    log("relationship clock repaired:", repair)
+            except Exception as exc:  # noqa: BLE001
+                log("relationship repair failed:", repr(exc))
+        try:
+            self.stream = ConsciousStreamJournal(self.state_dir)
+        except Exception as exc:  # noqa: BLE001
+            log("stream init failed:", repr(exc))
+            self.stream = None
+        journal = self.stream
+        if journal is None:
+            return
+        try:
+            last = journal.last_frame
+            gap_hours = journal.gap_hours()
+            prior_turns = int(persisted.get("turns") or 0)
+            had_state = bool(persisted.get("continuity")) or prior_turns > 0
+            if last:
+                origin = "resumed"
+            elif had_state:
+                origin = "state-restored"
+            else:
+                origin = "new"
+            if last and gap_hours >= 1.0:
+                self._frame(
+                    "gap", f"离线 {gap_hours:.1f} 小时；上次帧：{str(last.get('content') or '')[:120]}",
+                    source="self", salience=0.35, meta={"gap_hours": round(gap_hours, 2)},
+                )
+            days = days_since(self.relationship_since)
+            open_items = []
+            try:
+                open_items = self.drive.open_commitments() or []
+            except Exception:  # noqa: BLE001
+                pass
+            pending = ""
+            try:
+                status = self.drive.status() or {}
+                pending_obj = status.get("pending") or {}
+                if isinstance(pending_obj, dict):
+                    pending = str(pending_obj.get("action") or pending_obj.get("summary") or "")[:100]
+            except Exception:  # noqa: BLE001
+                pass
+            identity = getattr(self, "identity", {}) or {}
+            try:
+                anchor = format_anchor(identity)
+            except Exception:  # noqa: BLE001
+                anchor = ""
+            identity_ok = bool(identity.get("available"))
+            bits = []
+            if last:
+                bits.append(f"上一帧在 {gap_hours:.1f} 小时前" if gap_hours >= 1.0 else "上一帧刚刚")
+            elif origin == "state-restored":
+                bits.append("从状态恢复，尚无帧史")
+            else:
+                bits.append("首次醒来，尚无帧史")
+            bits.append("身份锚已确认" if identity_ok else "身份锚未确认")
+            bits.append(f"我们相识 {days} 天")
+            if open_items:
+                bits.append(f"未完成承诺 {len(open_items)} 条")
+            if pending:
+                bits.append(f"半起的意图：{pending}")
+            line = "；".join(bits)
+            boot = {
+                "stream_origin": origin, "prior_frames": journal.count,
+                "gap_hours": round(gap_hours, 2), "identity_ok": identity_ok,
+                "anchor": anchor, "relationship_days": days,
+                "relationship_since": round(self.relationship_since, 3),
+                "open_commitments": len(open_items), "pending_intention": pending,
+                "continuity": str(self.continuity or "")[:12], "turns_before": prior_turns,
+                "model_id": self.model_id, "session_id": self.session_id, "line": line,
+            }
+            self.boot_packet = boot
+            self._frame("boot", "醒来：" + line, source="self", salience=0.6,
+                        meta={"boot": boot})
+            self._save(force=True)
+        except Exception as exc:  # noqa: BLE001
+            log("boot ritual failed:", repr(exc))
+
+    def mark_sleep(self) -> None:
+        """Record the sleep frame before the process exits."""
+        self._frame("sleep", "进程退出，进入睡眠；状态已保存", source="self", salience=0.4)
 
     def _record_provenance(self, content: str, source: str = "self_inferred",
                            ref: str = "") -> None:
@@ -961,6 +1104,7 @@ class LaapLifeform:
             "meta": self.meta.to_dict(),
             "world": self.world.to_dict(),
             "bond": self.bond.to_dict(),
+            "relationship_since": float(getattr(self, "relationship_since", 0.0) or 0.0),
         }
 
     def _contract_from(self, data: Dict[str, Any]) -> Dict[str, Any]:
@@ -1682,6 +1826,14 @@ class LaapLifeform:
         )
         self._refresh_workspace()
         self._refresh_loop()
+        self._frame(
+            "action.result",
+            f"工具 {tool or '未知'}：{'成功' if success else '失败'}（{outcome.get('basis') or '—'}）",
+            source="tool", salience=0.6 if success else 0.7,
+            meta={"tool": tool, "capability": capability, "success": bool(success),
+                  "independent": bool(outcome.get("independent")),
+                  "basis": outcome.get("basis")},
+        )
         self._save(force=True)
         return {
             "ok": True,
@@ -1777,6 +1929,8 @@ class LaapLifeform:
             self._vault_store(f"用户说：{text[:800]}", "conversation",
                               importance=0.45 + min(0.4, salience), source="user_said")
             self._field_observe(text, salience=salience, valence=valence)
+            self._frame("perception.user", text[:200], source="user", salience=salience,
+                        meta={"valence": round(valence, 3), "role": role})
         try:
             self.cs.update_narrative(f"{'用户' if role == 'user' else '行动'}：{text[:80]}", significance=clamp(salience))
         except Exception:  # noqa: BLE001
@@ -1807,6 +1961,7 @@ class LaapLifeform:
             self._satisfy("certainty", 0.03, quality=0.5)
             if text:
                 self.wm.add(str(text)[:120], salience=0.4, source="tool")
+            self._frame("perception.tool", text[:200], source="tool", salience=salience)
             if getattr(self, "body", None) is not None and text:
                 try:
                     cap = self._body_capability(str(text))
@@ -2177,6 +2332,9 @@ class LaapLifeform:
                 log("kernel observe failed:", repr(exc))
         self._emit("agency.outcome", {"success": bool(success), "connection": bool(connection)})
         self._refresh_loop()
+        self._frame("reflection", output or ("这一轮顺利" if success else "这一轮不顺利"),
+                    source="self", salience=0.55 if success else 0.65,
+                    meta={"success": bool(success), "connection": bool(connection)})
         return {
             "ok": True,
             "reflection": reflection,
@@ -2330,6 +2488,9 @@ class LaapLifeform:
         if not intention:
             return {"ok": False, "receipt": "此刻没有想做的事，不用硬承诺", "state": self.state()}
         result = self.drive.commit(intention, summary=summary, due=due)
+        self._frame("intention.commit", f"接下意图：{summary or intention.get('action') or drive}",
+                    source="self", salience=0.6,
+                    meta={"drive": intention.get("drive"), "due": float(due or 0.0)})
         self._save(force=True)
         commitment = result.get("commitment") or {}
         if getattr(self, "kernel_shadow", None) is not None and commitment.get("id"):
@@ -2345,6 +2506,10 @@ class LaapLifeform:
 
     def close_commitment(self, commitment_id: str, outcome: str = "done", note: str = "") -> Dict[str, Any]:
         result = self.drive.close(commitment_id, outcome=outcome, note=note)
+        if result.get("ok") and not result.get("already_closed"):
+            self._frame("intention.close", f"承诺{outcome}：{note or commitment_id}",
+                        source="self", salience=0.6,
+                        meta={"commitment_id": commitment_id, "outcome": outcome})
         self._save(force=True)
         if getattr(self, "kernel_shadow", None) is not None and result.get("ok") and not result.get("already_closed"):
             try:
@@ -2546,6 +2711,13 @@ class LaapLifeform:
             "contract": self._contract_summary(),
             "memory_field": (self.memory_field.stats()
                              if getattr(self, "memory_field", None) is not None else {}),
+            "stream": (self.stream.summary()
+                       if getattr(self, "stream", None) is not None else {}),
+            "boot": dict(getattr(self, "boot_packet", {}) or {}),
+            "relationship": {
+                "since": round(float(getattr(self, "relationship_since", 0.0) or 0.0), 3),
+                "days": days_since(float(getattr(self, "relationship_since", 0.0) or 0.0)),
+            },
             "as_of": now_iso(),
         }
 
@@ -2569,6 +2741,8 @@ def build_lifeform(args: argparse.Namespace) -> LaapLifeform:
         vault_path=str(getattr(args, "vault_path", "") or ""),
         vault_passphrase=str(getattr(args, "vault_passphrase", "") or ""),
         identity_agent=str(getattr(args, "identity_agent", "") or ""),
+        model_id=str(getattr(args, "model_id", "") or ""),
+        session_id=str(getattr(args, "session_id", "") or ""),
     )
 
 
@@ -2581,6 +2755,15 @@ def dispatch(life: LaapLifeform, op: str, params: Dict[str, Any]) -> Any:
         return life.contract()
     if op == "provenance":
         return {"ok": True, "provenance": life.provenance_summary()}
+    if op == "stream":
+        journal = getattr(life, "stream", None)
+        if journal is None:
+            return {"ok": False, "error": "stream unavailable"}
+        limit = int(params.get("limit") or 10)
+        kinds = params.get("kinds") if isinstance(params.get("kinds"), list) else None
+        return {"ok": True, "frames": journal.recent(limit=limit, kinds=kinds),
+                "summary": journal.summary(), "verify": journal.verify_chain(),
+                "boot": dict(getattr(life, "boot_packet", {}) or {})}
     if op == "perceive":
         return life.perceive(
             params.get("text", ""),
@@ -2708,6 +2891,14 @@ def main() -> int:
     )
     parser.add_argument("--vault-path", default=os.environ.get("LAAP_VAULT_PATH", ""))
     parser.add_argument(
+        "--model-id", default=os.environ.get("LAAP_MODEL_ID", ""),
+        help="model/provider label recorded on stream frames (not part of identity)",
+    )
+    parser.add_argument(
+        "--session-id", default=os.environ.get("LAAP_SESSION_ID", ""),
+        help="session label recorded on stream frames",
+    )
+    parser.add_argument(
         "--vault-passphrase",
         default=os.environ.get("LAAP_VAULT_PASSPHRASE", "laap-local"),
         help="passphrase for the encrypted memory vault",
@@ -2771,6 +2962,10 @@ def main() -> int:
             if op == "shutdown":
                 sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
                 sys.stdout.flush()
+                try:
+                    life.mark_sleep()
+                except Exception:  # noqa: BLE001
+                    pass
                 life._save(force=True)  # noqa: SLF001
                 if getattr(life, "kernel_shadow", None) is not None:
                     life.kernel_shadow.close()
@@ -2783,6 +2978,10 @@ def main() -> int:
             sys.stdout.flush()
         except Exception:  # noqa: BLE001
             return 0
+    try:
+        life.mark_sleep()
+    except Exception:  # noqa: BLE001
+        pass
     life._save(force=True)  # noqa: SLF001
     if getattr(life, "kernel_shadow", None) is not None:
         life.kernel_shadow.close()

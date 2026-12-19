@@ -78,11 +78,22 @@ class Bond:
         if not self.bond_mod:
             return {"available": False}
         try:
-            if not self.user_name:
+            # 不要每轮 init_bond：那会把 first_seen 重置成今天。只在确实没有
+            # bond 文件时初始化一次，并沿用已有 user_name。
+            loaded = None
+            if hasattr(self.bond_mod, "load_bond"):
                 try:
-                    self.bond_mod.init_bond("朋友")
+                    loaded = self.bond_mod.load_bond()
+                except Exception:  # noqa: BLE001
+                    loaded = None
+            if not loaded:
+                try:
+                    if hasattr(self.bond_mod, "init_bond"):
+                        loaded = self.bond_mod.init_bond(self.user_name or "朋友")
                 except Exception:  # noqa: BLE001
                     pass
+            if not self.user_name:
+                self.user_name = str((loaded or {}).get("user_name") or "朋友")
             bond = self.bond_mod.update_bond(message=str(message or "")[:400], hours_away=float(hours_away or 0.0)) or {}
             self.last_seen = time.time()
             return {"available": True, "level": bond.get("bond_level"), "stage": bond.get("stage")}

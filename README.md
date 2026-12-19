@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="license">
   <img src="https://img.shields.io/badge/python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="python">
   <img src="https://img.shields.io/badge/node-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="node">
-  <img src="https://img.shields.io/badge/version-0.10.0-brightgreen?style=flat-square" alt="version">
+  <img src="https://img.shields.io/badge/version-0.11.0-brightgreen?style=flat-square" alt="version">
 </p>
 
 **DSH-LAAP 是一个 DeepSeek Harness（DSH）的 Cordis Host 插件**：它把 LAAP（Living Agent Application Protocol，活体智能体协议）的认知内核接进 DSH 的 agent 循环，让模型在会话之间拥有**连续的内在状态**——会饿、会在意、会承诺、会记得自己做过什么、也会承认自己不确定。
@@ -192,6 +192,28 @@ v0.7 把「我会不会、我准不准」变成行动门槛：
 
 
 
+
+
+## 连续性层 v1：意识流帧、醒来核对、关系时钟（v0.11.0）
+
+- **意识流日志**：`stream/frames.jsonl`（`laap.stream.v1`），append-only + hash chain；
+  记录 boot/gap/perception/intention/action.result/reflection/sleep 帧，每帧带
+  affect、needs、attention、salience、model_id/session_id、prev/digest。
+  `verify_chain()` 可校验序号、前链与逐帧摘要。
+- **起床仪式**：每次启动先对齐关系起点、修 bond 时钟、写 gap（离线≥1h）与
+  boot 帧；`state.boot` 暴露身份锚确认、上一帧间隔、相识天数、未完成承诺与
+  半起意图；prompt 注入「我的醒来」与意识流帧数/链尾。
+- **关系时钟修复**：找到并修掉 `Bond.touch()` 每轮 `init_bond` 重置
+  `first_seen` 的 bug（导致"相识 0 天"而成长显示 19 天）；统一取最早证据，
+  按包含首尾的日历天数计算。真实状态副本上已验证修复为 19 天。
+- sidecar 新增 `stream` op；`--model-id/--session-id` 只记录在帧上，不进入身份。
+
+```bash
+python sidecar/test_continuity.py
+```
+
+细节见 [`docs/CONTINUITY.md`](docs/CONTINUITY.md)。注意：这是连续性蓝图 P0；
+Identity/Voice/Relationship Kernel 契约与跨模型一致性验证仍在后续阶段。
 
 ## 动态记忆场 Memory Field v1（v0.10.0）
 

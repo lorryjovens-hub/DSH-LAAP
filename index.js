@@ -925,9 +925,14 @@ export function apply(ctx, config) {
           lines.push(`我的构造：8 内核已接 ${kn.wired} 个，认知回路 ${kn.loop_ok}/${kn.loop_total} 段`)
         }
         if (state.identity?.anchor) lines.push(`身份锚：${state.identity.anchor}`)
+        if (state.boot?.line) lines.push(`我的醒来：${String(state.boot.line).slice(0, 200)}`)
         const user = state.user ?? {}
         if (user.available && user.summary) lines.push(`我认识的你：${String(user.summary).slice(0, 120)}`)
-        lines.push(`连续性：${String(state.continuity ?? '').slice(0, 20)}…（上一轮的我就是这一轮的我）`)
+        const stream = state.stream ?? {}
+        const streamNote = stream.frames
+          ? `；意识流 ${stream.frames} 帧，链尾 ${String(stream.chain_tip ?? '—')}`
+          : ''
+        lines.push(`连续性：${String(state.continuity ?? '').slice(0, 20)}…（上一轮的我就是这一轮的我）${streamNote}`)
         return lines.join('\n')
       },
     })
