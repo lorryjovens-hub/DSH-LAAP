@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="license">
   <img src="https://img.shields.io/badge/python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="python">
   <img src="https://img.shields.io/badge/node-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="node">
-  <img src="https://img.shields.io/badge/version-0.9.0-brightgreen?style=flat-square" alt="version">
+  <img src="https://img.shields.io/badge/version-0.10.0-brightgreen?style=flat-square" alt="version">
 </p>
 
 **DSH-LAAP 是一个 DeepSeek Harness（DSH）的 Cordis Host 插件**：它把 LAAP（Living Agent Application Protocol，活体智能体协议）的认知内核接进 DSH 的 agent 循环，让模型在会话之间拥有**连续的内在状态**——会饿、会在意、会承诺、会记得自己做过什么、也会承认自己不确定。
@@ -191,6 +191,30 @@ v0.7 把「我会不会、我准不准」变成行动门槛：
 测试仍是 `sidecar/test_psi.py`；`laap-ab/render_state.py` 已同步注入文案。
 
 
+
+
+## 动态记忆场 Memory Field v1（v0.10.0）
+
+不再只是"分层存储 + top-k 检索"，记忆变成一个可激活、会扩散、会重建的场：
+
+- **痕迹图**：`memory_field.json` 节点带来源、置信度、效价、需求标签、时效；
+  词面共现建联想边，共召回做 Hebbian 加强。
+- **编码门**：`encoding_gate(surprise, need, affect, verified, commitment)`
+  加权（0.35/0.30/0.20/0.10/0.05，阈值 0.42）；重要/意外/核验过的经历才进记忆场。
+- **激活扩散**：查询 token + 当前需求缺口作为线索，5 步同步扩散
+  `a_i ← clamp(0.55·a_i + 0.45·seed_i + 0.35·Σ w_ij a_j)` + 全局抑制；
+  没有查询词共享的关联记忆也能浮现。
+- **元记忆**：召回返回 `memory_confidence` 与 `uncertain`，以及
+  `reconstructed` 重建标记；`laap_recall` 的渲染会提示置信不足。
+- **再巩固**：每次成功召回增强浮现痕迹并增加共召回边。
+- **同步**：启动时从情景/语义/技能/最多 200 条 vault 同步，按 hash 去重；
+  新用户轮次经编码门进入。
+
+```bash
+python sidecar/test_memory_field.py
+```
+
+细节与限制见 [`docs/MEMORY-FIELD.md`](docs/MEMORY-FIELD.md)。
 
 ## 记忆系统修复与工程化（v0.9.0）
 

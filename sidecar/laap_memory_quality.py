@@ -292,7 +292,7 @@ def _coerce_ts(value: Any) -> float:
 
 # ── recall ranking ──────────────────────────────────────────────────────
 KIND_TRUST = {"episodic": 0.72, "semantic": 0.62, "procedural": 0.70,
-              "vault": 0.78, "semantic-index": 0.50}
+              "vault": 0.78, "semantic-index": 0.50, "field": 0.85}
 SOURCE_TRUST = {"tool_verified": 0.9, "external_verified": 0.9,
                 "user_said": 0.65, "self_inferred": 0.35}
 

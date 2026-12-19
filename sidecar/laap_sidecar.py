@@ -32,7 +32,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from laap_core import CoreDynamics, SetpointPsiEngine
+from laap_core import SETPOINT, CoreDynamics, SetpointPsiEngine
 from laap_identity import format_anchor, load_identity
 from laap_drive import DriveEngine
 from laap_purpose import PurposeEngine
@@ -50,6 +50,7 @@ from laap_contract import TransitionLog, digest as contract_digest, project as p
 from laap_provenance import ProvenanceStore
 from laap_memory_quality import (LexicalMemoryIndex, cleanup_engines, contains_junk_marker,
                                  merge_recall)
+from laap_memory_field import MemoryField, need_tags_from_text
 
 LOG_PREFIX = "[laap-sidecar]"
 
@@ -450,6 +451,59 @@ class LaapLifeform:
         except Exception:  # noqa: BLE001
             pass
         self._clean_memory_on_load()
+        self.memory_field = None
+        try:
+            self.memory_field = MemoryField(self.state_dir / "memory_field.json")
+            if self.memory_field.error:
+                log("memory field warning:", self.memory_field.error)
+            report = self.memory_field.sync_sources(self.episodic, self.semantic, self.procedural)
+            if report.get("added"):
+                log("memory field synced:", report)
+            if getattr(self, "vault", None) is not None:
+                try:
+                    vault_entries = self.vault.retrieve(limit=200)
+                    vault_report = self.memory_field.sync_vault(vault_entries)
+                    if vault_report.get("added"):
+                        log("memory field synced vault:", vault_report)
+                except Exception as exc:  # noqa: BLE001
+                    log("memory field vault sync failed:", repr(exc))
+        except Exception as exc:  # noqa: BLE001
+            log("memory field init failed:", repr(exc))
+
+    def _need_deficits(self) -> Dict[str, float]:
+        """Current need deficits (setpoint - satisfaction), used to bias activation."""
+        try:
+            return {need: round(max(0.0, float(SETPOINT.get(need, 0.5)) - float(value)), 3)
+                    for need, value in self._needs().items()}
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _field_observe(self, text: str, salience: float, valence: float,
+                       role: str = "user", verified: bool = False,
+                       commitment: bool = False) -> Optional[Dict[str, Any]]:
+        """Surprise/need-gated encoding of an experience into the memory field."""
+        field_obj = getattr(self, "memory_field", None)
+        if field_obj is None or role != "user":
+            return None
+        try:
+            tags = need_tags_from_text(text)
+            deficits = self._need_deficits()
+            dominant = self._dominant()
+            need_relevance = max(tags.values(), default=0.0)
+            if dominant and deficits:
+                need_relevance = max(need_relevance,
+                                     min(1.0, float(deficits.get(dominant, 0.0)) * 1.6))
+            surprise = float(getattr(self.psi._state, "prediction_error", 0.0) or 0.0)
+            gate = field_obj.observe_episode(
+                text, source="user_said", valence=valence, surprise=surprise,
+                need_relevance=need_relevance, affect=min(1.0, abs(valence) + 0.2),
+                verified=verified, commitment=commitment, needs=tags or (
+                    {dominant: 1.0} if dominant else {}),
+            )
+            return gate
+        except Exception as exc:  # noqa: BLE001
+            log("memory field observe failed:", repr(exc))
+            return None
 
     def _record_provenance(self, content: str, source: str = "self_inferred",
                            ref: str = "") -> None:
@@ -1603,6 +1657,12 @@ class LaapLifeform:
                         context_triggers=triggers, domain=capability or tool,
                     )
                 self._record_provenance(f"skill:{skill_id}", "tool_verified", ref="tool_verify")
+                if getattr(self, "memory_field", None) is not None:
+                    self.memory_field.encode(
+                        "skill", f"技能「用 {tool} 完成任务」：调用工具 → 独立核验通过",
+                        source="tool_verified", verified=True, confidence=0.9,
+                        origin="tool_verify", needs={"competence": 0.8},
+                    )
             except Exception as exc:  # noqa: BLE001
                 log("procedural skill record failed:", repr(exc))
         if verdict.get("agreed") is False:
@@ -1716,6 +1776,7 @@ class LaapLifeform:
         if role == "user":
             self._vault_store(f"用户说：{text[:800]}", "conversation",
                               importance=0.45 + min(0.4, salience), source="user_said")
+            self._field_observe(text, salience=salience, valence=valence)
         try:
             self.cs.update_narrative(f"{'用户' if role == 'user' else '行动'}：{text[:80]}", significance=clamp(salience))
         except Exception:  # noqa: BLE001
@@ -1841,7 +1902,24 @@ class LaapLifeform:
         query = str(query or "").strip()
         limit = max(1, min(12, int(limit or 5)))
         groups: List[Tuple[str, List[Dict[str, Any]]]] = []
+        field_items: List[Dict[str, Any]] = []
+        field_confidence: Optional[float] = None
+        field_uncertain: Optional[bool] = None
         if query:
+            field_obj = getattr(self, "memory_field", None)
+            if field_obj is not None:
+                try:
+                    field_out = field_obj.activate(query, need_weights=self._need_deficits(),
+                                                   limit=limit + 3)
+                    field_items = field_out.get("results") or []
+                    field_confidence = field_out.get("confidence")
+                    field_uncertain = field_out.get("uncertain")
+                    active_ids = field_out.get("active_ids") or []
+                    if active_ids:
+                        # Recall is reconsolidation: strengthen and Hebbian-link what surfaced.
+                        field_obj.reinforce(active_ids, query)
+                except Exception as exc:  # noqa: BLE001
+                    log("memory field recall failed:", repr(exc))
             try:
                 items: List[Dict[str, Any]] = []
                 for score, trace in self._search_episodes(query, limit):
@@ -1892,8 +1970,16 @@ class LaapLifeform:
                 groups.append(("semantic-index", items))
             except Exception as exc:  # noqa: BLE001
                 log("semantic index recall failed:", repr(exc))
+            if field_items:
+                groups.insert(0, ("field", field_items))
         results = merge_recall(groups, query=query, limit=limit + 3)
-        return {"query": query, "results": results[: limit + 3], "state": self.state()}
+        return {
+            "query": query, "results": results[: limit + 3],
+            "memory_confidence": field_confidence,
+            "uncertain": field_uncertain,
+            "reconstructed": bool(field_items),
+            "state": self.state(),
+        }
 
     def remember(
         self,
@@ -2458,6 +2544,8 @@ class LaapLifeform:
             "kernels": self.kernels.snapshot() if getattr(self, "kernels", None) is not None else {},
             "bus": self.bus.summary() if getattr(self, "bus", None) is not None else {},
             "contract": self._contract_summary(),
+            "memory_field": (self.memory_field.stats()
+                             if getattr(self, "memory_field", None) is not None else {}),
             "as_of": now_iso(),
         }
 

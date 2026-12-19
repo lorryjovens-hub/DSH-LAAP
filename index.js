@@ -165,10 +165,30 @@ function formatRecall(result) {
   if (!results.length) return `（关于「${result.query ?? ''}」没有记忆浮现）`
   const lines = [`关于「${result.query}」浮现 ${results.length} 条记忆：`]
   for (const item of results) {
-    const kind = item.kind === 'semantic' ? '语义' : item.kind === 'procedural' ? '技能' : '情景'
+    const rawKind = String(item.kind ?? '')
+    const kind = rawKind === 'field'
+      ? '浮现'
+      : rawKind === 'semantic'
+        ? '语义'
+        : rawKind === 'procedural'
+          ? '技能'
+          : rawKind === 'episodic'
+            ? '情景'
+            : rawKind.startsWith('vault')
+              ? '加密库'
+              : rawKind === 'semantic-index'
+                ? '索引'
+                : '记忆'
     const when = item.at ? `${item.at} ` : ''
     lines.push(`- [${kind} ${item.score}] ${when}${item.text}`)
   }
+  const notes = []
+  if (typeof result.memory_confidence === 'number') {
+    notes.push(`记忆场置信度 ${Number(result.memory_confidence).toFixed(2)}`)
+  }
+  if (result.uncertain) notes.push('置信不足：把这次回忆当线索，不确定就直说或追问')
+  if (result.reconstructed) notes.push('这次回忆由当前线索重建，可能有偏差')
+  if (notes.length) lines.push(notes.join('；'))
   return lines.join('\n')
 }
 
@@ -187,7 +207,7 @@ const STATE_TOOL = {
 const RECALL_TOOL = {
   name: 'laap_recall',
   description:
-    '从自己长期记忆里检索与查询相关的经历、事实或技能。回答关于过去对话、用户偏好、做过什么事的问题前先调用它。',
+    '从动态记忆场里激活与查询相关的经历、事实或技能（不是简单检索：关联痕迹会被扩散激活，结果会标注置信度与重建提示）。回答关于过去对话、用户偏好、做过什么事的问题前先调用它。',
   parameters: {
     type: 'object',
     additionalProperties: false,
