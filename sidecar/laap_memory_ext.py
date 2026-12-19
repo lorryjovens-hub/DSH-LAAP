@@ -18,6 +18,8 @@ from pathlib import Path
 from collections import deque
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from laap_memory_quality import contains_junk_marker, is_junk_phrase
+
 # 中文虚词/高频无信息片段：巩固时不要把它们变成概念
 STOP_TOKENS = {
     "用户", "我说", "的是", "这个", "那个", "一下", "什么", "怎么", "可以",
@@ -178,6 +180,7 @@ class MemoryExt:
         self.consolidation_count: int = int(state.get("consolidation_count") or 0)
         self.forgotten_count: int = int(state.get("forgotten_count") or 0)
         self.auto_concepts: List[str] = list(state.get("auto_concepts") or [])
+        self.on_write = None  # optional callback(kind, text) for provenance/auditing
 
     # ── 巩固：episode → semantic ─────────────────────────────────────
     def consolidate(self, now: Optional[float] = None, window: int = 120, min_support: int = 3) -> Dict[str, Any]:
@@ -186,11 +189,14 @@ class MemoryExt:
         contents: List[str] = []
         for trace in episodes:
             try:
-                contents.append(str(getattr(trace, "content", "") or ""))
+                content = str(getattr(trace, "content", "") or "")
+                if content and not contains_junk_marker(content):
+                    contents.append(content)
             except Exception:  # noqa: BLE001
                 continue
         # G3：用「最长频繁子串」代替 2-gram 碎片，专有名词不再被切碎
-        phrases = frequent_phrases(contents, min_support=min_support, limit=24)
+        phrases = [(phrase, count) for phrase, count in frequent_phrases(
+            contents, min_support=min_support, limit=24) if not is_junk_phrase(phrase)]
 
         added_concepts = 0
         added_facts = 0
@@ -213,6 +219,11 @@ class MemoryExt:
                 )
                 added_concepts += 1
                 self.auto_concepts.append(phrase)
+                if callable(getattr(self, "on_write", None)):
+                    try:
+                        self.on_write("concept", f"{phrase}：反复出现于 {count} 段经历")
+                    except Exception:  # noqa: BLE001
+                        pass
             except Exception:  # noqa: BLE001
                 continue
 
@@ -220,8 +231,16 @@ class MemoryExt:
         for sample in samples_of(episodes, ("喜欢", "讨厌", "偏好", "习惯", "总是")):
             try:
                 body = sample.split("：", 1)[-1]
+                body = str(body or "").strip()
+                if not body or contains_junk_marker(body):
+                    continue
                 self.semantic.encode_fact("用户", "提到", body[:120], confidence=0.6)
                 added_facts += 1
+                if callable(getattr(self, "on_write", None)):
+                    try:
+                        self.on_write("fact", f"用户 提到 {body[:120]}")
+                    except Exception:  # noqa: BLE001
+                        pass
             except Exception:  # noqa: BLE001
                 break
             if added_facts >= 5:

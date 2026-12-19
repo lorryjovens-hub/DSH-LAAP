@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="license">
   <img src="https://img.shields.io/badge/python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="python">
   <img src="https://img.shields.io/badge/node-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="node">
-  <img src="https://img.shields.io/badge/version-0.8.0-brightgreen?style=flat-square" alt="version">
+  <img src="https://img.shields.io/badge/version-0.9.0-brightgreen?style=flat-square" alt="version">
 </p>
 
 **DSH-LAAP 是一个 DeepSeek Harness（DSH）的 Cordis Host 插件**：它把 LAAP（Living Agent Application Protocol，活体智能体协议）的认知内核接进 DSH 的 agent 循环，让模型在会话之间拥有**连续的内在状态**——会饿、会在意、会承诺、会记得自己做过什么、也会承认自己不确定。
@@ -190,6 +190,33 @@ v0.7 把「我会不会、我准不准」变成行动门槛：
 
 测试仍是 `sidecar/test_psi.py`；`laap-ab/render_state.py` 已同步注入文案。
 
+
+
+## 记忆系统修复与工程化（v0.9.0）
+
+针对真实状态里发现的问题（149 条语义"事实"全是自引用垃圾、111 个自动概念含 51 个碎片、语义索引 7.7MB 虚胖），做了一轮修复：
+
+- **写入过滤**：`laap_memory_quality.is_junk_phrase` 拦截自引用链 / 最长频繁子串 /
+  碎片 token；巩固阶段跳过垃圾源文本；`laap_remember` 拒绝垃圾概念写入。
+- **启动清理**：sidecar 恢复后、首次保存前清理语义垃圾概念、坏 auto_concepts、
+  重复 episode/关系；幂等。
+- **索引压缩**：`LexicalMemoryIndex`（`laap.lexical.v1`）替换旧的 20k 维伪嵌入
+  索引，去重 + 词面召回；旧文件自动迁移。真实副本上 7.7MB → 34KB（142→132 条）。
+- **来源覆盖**：用户消息入情景记忆、`laap_remember`、巩固写入全部记 provenance；
+  `tool_verified` 只由独立核验产生。
+- **技能沉淀**：只有独立核验通过的工具成功才写入 `tool:<tool>` 程序性技能。
+- **统一召回**：`merge_recall` 跨记忆层按相对相关度/来源可信度/时效排序、去重、
+  剔除垃圾。
+
+维护命令：
+
+```bash
+python sidecar/laap_memory_quality.py --state-dir ~/.laap          # dry-run 报告
+python sidecar/laap_memory_quality.py --state-dir ~/.laap --apply  # 先停 sidecar，自动备份
+python sidecar/test_memory_quality.py
+```
+
+细节见 [`docs/MEMORY.md`](docs/MEMORY.md)。重载 sidecar 会自动触发内存清理。
 
 ## 统一状态契约、记忆来源与迁移（v0.8.0）
 

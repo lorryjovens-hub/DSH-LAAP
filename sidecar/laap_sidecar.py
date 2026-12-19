@@ -48,6 +48,8 @@ from laap_bus import CognitiveBus
 from laap_kernels import KernelRegistry
 from laap_contract import TransitionLog, digest as contract_digest, project as project_contract
 from laap_provenance import ProvenanceStore
+from laap_memory_quality import (LexicalMemoryIndex, cleanup_engines, contains_junk_marker,
+                                 merge_recall)
 
 LOG_PREFIX = "[laap-sidecar]"
 
@@ -338,12 +340,22 @@ class LaapLifeform:
             for entry in self.vault.retrieve(query=query.strip(), limit=max(1, min(20, limit))):
                 mtype = getattr(entry.type, "value", str(entry.type))
                 at = time.strftime("%m-%d %H:%M", time.localtime(entry.created_at or time.time()))
+                source = ""
+                try:
+                    if getattr(self, "provenance", None) is not None:
+                        hits = self.provenance.lookup(str(entry.content)[:2000])
+                        if hits:
+                            source = str(hits[-1].get("source") or "")
+                except Exception:  # noqa: BLE001
+                    source = ""
                 out.append(
                     {
                         "kind": f"vault:{mtype}",
                         "text": str(entry.content)[:400],
                         "score": round(clamp(float(entry.importance or 0.5)), 3),
                         "at": at,
+                        "ts": float(entry.created_at or 0.0),
+                        "source": source,
                     }
                 )
         except Exception as exc:  # noqa: BLE001
@@ -433,6 +445,32 @@ class LaapLifeform:
         self.semantic_index = SemanticIndex(
             self._init_semantic_index(), self.state_dir / "semantic_index.json"
         )
+        try:
+            self.mem_ext.on_write = self._record_consolidation_write
+        except Exception:  # noqa: BLE001
+            pass
+        self._clean_memory_on_load()
+
+    def _record_provenance(self, content: str, source: str = "self_inferred",
+                           ref: str = "") -> None:
+        try:
+            if getattr(self, "provenance", None) is not None:
+                self.provenance.record(content, source, ref=ref)
+        except Exception as exc:  # noqa: BLE001
+            log("provenance record failed:", repr(exc))
+
+    def _record_consolidation_write(self, kind: str, text: str) -> None:
+        self._record_provenance(text, "self_inferred", ref=f"consolidate:{kind}")
+
+    def _clean_memory_on_load(self) -> None:
+        """Drop junk concepts/fragments and duplicate memories after restore."""
+        try:
+            report = cleanup_engines(self.semantic, self.mem_ext, self.episodic)
+            self.memory_gc_report = report
+            if any(int(v or 0) for v in report.values() if isinstance(v, (int, float))):
+                log("memory cleanup on load:", report)
+        except Exception as exc:  # noqa: BLE001
+            log("memory cleanup failed:", repr(exc))
 
     # ── 新层初始化 ────────────────────────────────────────────────────
     def _ensure_aris_path(self) -> None:
@@ -488,10 +526,11 @@ class LaapLifeform:
 
     def _init_semantic_index(self):
         try:
-            import laap_semantic_memory as sem  # noqa: WPS433
-
             target = self.state_dir / "semantic_index.json"
-            return sem.LaapSemanticMemory(path=target)
+            index = LexicalMemoryIndex(target)
+            if index.error:
+                log("semantic index warning:", index.error)
+            return index
         except Exception as exc:  # noqa: BLE001
             log("semantic index init failed:", repr(exc))
             return None
@@ -1549,6 +1588,23 @@ class LaapLifeform:
                 self.body.record_action(capability, success=success, error=error_text)
             except Exception as exc:  # noqa: BLE001
                 log("body record (tool) failed:", repr(exc))
+        if outcome.get("independent") and success and tool:
+            # 只有独立核验通过的成功才沉淀为程序性技能，避免把工具自报当经验。
+            try:
+                skill_id = f"tool:{tool}"
+                if skill_id in getattr(self.procedural, "skills", {}):
+                    self.procedural.practice_skill(skill_id, True)
+                else:
+                    triggers = [tool]
+                    if capability and capability != tool:
+                        triggers.append(capability)
+                    self.procedural.encode_skill(
+                        skill_id, f"用 {tool} 完成任务", ["调用工具", "独立核验通过"],
+                        context_triggers=triggers, domain=capability or tool,
+                    )
+                self._record_provenance(f"skill:{skill_id}", "tool_verified", ref="tool_verify")
+            except Exception as exc:  # noqa: BLE001
+                log("procedural skill record failed:", repr(exc))
         if verdict.get("agreed") is False:
             try:
                 self.self_view.attribute(f"工具 {tool} 的执行结果", did_i_cause=True, confidence=0.5)
@@ -1649,6 +1705,11 @@ class LaapLifeform:
                     emotional_valence=valence,
                     emotional_arousal=self._arousal(),
                     priority=priority,
+                )
+                self._record_provenance(
+                    f"{'用户说' if role == 'user' else '我做了'}：{text[:500]}",
+                    "user_said" if role == "user" else "self_inferred",
+                    ref="episodic",
                 )
             except Exception as exc:  # noqa: BLE001
                 log("episode encode failed:", repr(exc))
@@ -1779,30 +1840,39 @@ class LaapLifeform:
     def recall(self, query: str, limit: int = 5) -> Dict[str, Any]:
         query = str(query or "").strip()
         limit = max(1, min(12, int(limit or 5)))
-        results: List[Dict[str, Any]] = []
+        groups: List[Tuple[str, List[Dict[str, Any]]]] = []
         if query:
             try:
+                items: List[Dict[str, Any]] = []
                 for score, trace in self._search_episodes(query, limit):
-                    results.append(
+                    content = str(trace.content)
+                    items.append(
                         {
                             "kind": "episodic",
-                            "text": trace.content,
+                            "text": content,
                             "score": round(score, 3),
                             "at": time.strftime("%m-%d %H:%M", time.localtime(trace.timestamp)),
+                            "ts": float(getattr(trace, "timestamp", 0.0) or 0.0),
+                            "source": "user_said" if content.startswith("用户说：") else "",
                         }
                     )
+                groups.append(("episodic", items))
             except Exception as exc:  # noqa: BLE001
                 log("episodic recall failed:", repr(exc))
             try:
+                items = []
                 for concept_id, score in self.semantic.query(self._keywords(query), max_results=limit):
                     concept = self.semantic.concepts.get(concept_id, {})
                     text = f"{concept_id}：{(concept or {}).get('definition', '')}"
-                    results.append({"kind": "semantic", "text": text[:300], "score": round(float(score), 3), "at": ""})
+                    items.append({"kind": "semantic", "text": text[:300],
+                                  "score": round(float(score), 3), "at": ""})
+                groups.append(("semantic", items))
             except Exception as exc:  # noqa: BLE001
                 log("semantic recall failed:", repr(exc))
             try:
+                items = []
                 for skill in self.procedural.retrieve_skill(query, max_results=2):
-                    results.append(
+                    items.append(
                         {
                             "kind": "procedural",
                             "text": f"技能「{skill.get('name')}」：{' → '.join(skill.get('steps') or [])}",
@@ -1810,18 +1880,19 @@ class LaapLifeform:
                             "at": "",
                         }
                     )
+                groups.append(("procedural", items))
             except Exception as exc:  # noqa: BLE001
                 log("procedural recall failed:", repr(exc))
             try:
-                results.extend(self._vault_search(query, limit))
+                groups.append(("vault", self._vault_search(query, limit)))
             except Exception as exc:  # noqa: BLE001
                 log("vault recall failed:", repr(exc))
             try:
-                for item in self.semantic_index.recall(query, top_k=3):
-                    results.append({**item, "at": ""})
+                items = [{**item, "at": ""} for item in self.semantic_index.recall(query, top_k=5)]
+                groups.append(("semantic-index", items))
             except Exception as exc:  # noqa: BLE001
                 log("semantic index recall failed:", repr(exc))
-        results.sort(key=lambda item: item["score"], reverse=True)
+        results = merge_recall(groups, query=query, limit=limit + 3)
         return {"query": query, "results": results[: limit + 3], "state": self.state()}
 
     def remember(
@@ -1844,6 +1915,9 @@ class LaapLifeform:
                 subject_s = str(subject or "用户")[:120]
                 predicate_s = str(predicate or "related_to")[:120]
                 object_s = str(obj or text)[:240]
+                if contains_junk_marker(subject_s) or contains_junk_marker(object_s):
+                    return {"ok": False, "receipt": "拒绝写入：内容像自动生成的垃圾概念",
+                            "state": self.state()}
                 self.semantic.encode_fact(subject_s, predicate_s, object_s, confidence=0.85)
                 try:
                     self.episodic.encode_episode(
@@ -1900,6 +1974,8 @@ class LaapLifeform:
         if kind in ("fact", "skill"):
             # 只有写入新事实/技能这种真实学习事件才满足 growth
             growth_gain = self._satisfy("growth", 0.05, quality=0.85)
+        self._record_provenance(text or f"{subject} {predicate} {obj}", source,
+                                ref=f"remember:{kind}")
         self._save()
         return {
             "ok": True,
