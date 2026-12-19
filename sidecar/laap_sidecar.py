@@ -230,6 +230,7 @@ class LaapLifeform:
         self.vault = None
         self.vault_error = ""
         self._vault_types = set()
+        self._vault_weak = False
         self._init_vault(vault_path, vault_passphrase)
 
         # 核态：用 setpoint 动力学替换 vendored 的「回归 0.5 弹簧」
@@ -330,6 +331,9 @@ class LaapLifeform:
             path = Path(vault_path) if vault_path else (self.state_dir / "memory.vault")
             path.parent.mkdir(parents=True, exist_ok=True)
             self.vault = MemoryVault(str(path), passphrase=passphrase or "", enable_embeddings=False)
+            self._vault_weak = (passphrase or "") in ("", "laap-local")
+            if self._vault_weak:
+                log("WARNING: vault uses the weak default passphrase; set LAAP_VAULT_PASSPHRASE")
             log(f"vault ready path={path} entries={self.vault.count()}")
         except Exception as exc:  # noqa: BLE001
             self.vault = None
@@ -400,6 +404,7 @@ class LaapLifeform:
                 "available": True,
                 "entries": int(stats.get("total_memories") or 0),
                 "by_type": stats.get("by_type") or {},
+                "weak_passphrase": bool(getattr(self, "_vault_weak", False)),
             }
         except Exception as exc:  # noqa: BLE001
             return {"available": False, "error": repr(exc)}

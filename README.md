@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="license">
   <img src="https://img.shields.io/badge/python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="python">
   <img src="https://img.shields.io/badge/node-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="node">
-  <img src="https://img.shields.io/badge/version-0.18.0-brightgreen?style=flat-square" alt="version">
+  <img src="https://img.shields.io/badge/version-0.19.0-brightgreen?style=flat-square" alt="version">
 </p>
 
 **DSH-LAAP 是一个 DeepSeek Harness（DSH）的 Cordis Host 插件**：它把 LAAP（Living Agent Application Protocol，活体智能体协议）的认知内核接进 DSH 的 agent 循环，让模型在会话之间拥有**连续的内在状态**——会饿、会在意、会承诺、会记得自己做过什么、也会承认自己不确定。
@@ -200,6 +200,21 @@ v0.7 把「我会不会、我准不准」变成行动门槛：
 
 
 
+
+
+## Vault 口令感知密钥清洗与弱口令告警（v0.19.0）
+
+- `scripts/scrub_vault.py`：按口令打开加密 Vault，扫描可疑密钥条目；默认 dry-run，
+  `--apply` 先备份 `memory.vault`/wal/shm 到 `backups/vault-scrub-<ts>/`，再逐条用
+  `[REDACTED...]` 重写（同 id、version+1、重新签名）；不打印密钥内容。侧车停掉后运行。
+- sidecar 检测到默认弱口令 `laap-local` 时启动日志告警；`vault` stats 增加
+  `weak_passphrase` 字段。
+- `scripts/check_all.py` 覆盖全部 sidecar 测试 + `node --check`。
+- 测试：`test_vault_scrub.py`；文档 [`docs/HARDENING.md`](docs/HARDENING.md)。
+
+```bash
+python scripts/scrub_vault.py --state-dir ~/.laap --passphrase '你的口令' --apply
+```
 
 ## 信念修订、时间有效性与统一回归入口（v0.18.0）
 

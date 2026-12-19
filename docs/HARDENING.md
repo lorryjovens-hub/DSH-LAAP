@@ -28,9 +28,11 @@ python scripts/scrub_secrets.py --state-dir ~/.laap --apply
 
 ## 已知仍需硬化
 
-- 旧 Vault（`memory.vault`）内可能仍有历史密钥（加密存储）：需要按口令打开、
-  逐条重写或删除；本轮只覆盖明文状态与新的写入。
-- 默认 Vault 口令 `laap-local` 仍是弱口令，建议更换；`laap_port.py` 导出包含
+- 旧 Vault（`memory.vault`）内可能仍有历史密钥（加密存储）：已提供
+  `scripts/scrub_vault.py --state-dir ~/.laap --passphrase <口令> [--apply]`，
+  按口令逐条重写并先备份；重写会提升 version/重新签名，未保留旧 embedding。
+- 默认 Vault 口令 `laap-local` 仍是弱口令：sidecar 启动会告警，`vault` stats
+  含 `weak_passphrase`；请更换 `LAAP_VAULT_PASSPHRASE`。`laap_port.py` 导出包含
   完整状态（含加密 Vault），请妥善保管。
 - 备份/恢复使用 `sidecar/laap_port.py`（manifest SHA-256、路径安全、非空保护）；
   迁移前停 sidecar 或接受移动快照风险。
