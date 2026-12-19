@@ -901,6 +901,7 @@ export function apply(ctx, config) {
           lines.push(`我的身体：${b.capabilities} 种能力，最近 ${b.neuro?.proprioception ?? 0} 次动作（成功率 ${rate}），接线 ${b.wiring_count ?? 0} 条`)
         }
         if (state.body_v2?.line) lines.push(`我的身体图式：${String(state.body_v2.line).slice(0, 200)}`)
+        if (state.nervous_system?.line) lines.push(`我的神经系统：${String(state.nervous_system.line).slice(0, 200)}`)
         // G5：显著性竞争的结果（为什么这一轮注意到这些）
         const ws = state.workspace ?? {}
         if (Array.isArray(ws.items) && ws.items.length) {

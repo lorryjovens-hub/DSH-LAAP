@@ -57,6 +57,7 @@ from laap_relationship import (RelationshipKernel, days_since, relationship_sinc
 from laap_identity_kernel import IdentityKernel
 from laap_voice import VoiceStore, check_style
 from laap_body_v2 import BodySchemaV2
+from laap_nervous_system import NervousSystem
 
 LOG_PREFIX = "[laap-sidecar]"
 
@@ -187,6 +188,7 @@ class LaapLifeform:
         self.voice = None
         self.relationship_kernel = None
         self.body_v2 = None
+        self.nervous_system = None
         self.contract_log = None
         self.provenance = None
         try:
@@ -545,6 +547,28 @@ class LaapLifeform:
             log("stream frame failed:", kind, repr(exc))
             return None
 
+    def _ns_chain(self, name: str, detail: str = "",
+                  payload: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+        ns = getattr(self, "nervous_system", None)
+        if ns is None:
+            return None
+        try:
+            return ns.chain(name, detail=detail, payload=payload)
+        except Exception as exc:  # noqa: BLE001
+            log("nervous chain failed:", name, repr(exc))
+            return None
+
+    def _ns_reflex(self, name: str, detail: str = "",
+                   payload: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+        ns = getattr(self, "nervous_system", None)
+        if ns is None:
+            return None
+        try:
+            return ns.reflex(name, detail=detail, payload=payload)
+        except Exception as exc:  # noqa: BLE001
+            log("nervous reflex failed:", name, repr(exc))
+            return None
+
     def _init_continuity_layer(self) -> None:
         """Repair the relationship clock and run the boot ritual on the stream."""
         persisted = self.persisted or {}
@@ -564,6 +588,10 @@ class LaapLifeform:
                                         body_schema=getattr(self, "body", None))
         except Exception as exc:  # noqa: BLE001
             log("body schema v2 init failed:", repr(exc))
+        try:
+            self.nervous_system = NervousSystem(self.state_dir / "nervous_system.json")
+        except Exception as exc:  # noqa: BLE001
+            log("nervous system init failed:", repr(exc))
         cultivation_since = 0.0
         try:
             cstate = json.loads(
@@ -699,6 +727,7 @@ class LaapLifeform:
             self.boot_packet = boot
             self._frame("boot", "醒来：" + line, source="self", salience=0.6,
                         meta={"boot": boot})
+            self._ns_chain("wake", detail="boot")
             self._save(force=True)
         except Exception as exc:  # noqa: BLE001
             log("boot ritual failed:", repr(exc))
@@ -1207,6 +1236,7 @@ class LaapLifeform:
     def self_packet(self) -> Dict[str, Any]:
         """Model/client-agnostic waking packet (laap.packet.v1)."""
         state = self.state()
+        self._ns_chain("infer", detail="self_packet")
         kernel = getattr(self, "identity_kernel", None)
         voice = getattr(self, "voice", None)
         relation = getattr(self, "relationship_kernel", None)
@@ -1252,6 +1282,10 @@ class LaapLifeform:
                 "pending": drive.get("pending") if isinstance(drive, dict) else None,
                 "memory_field": state.get("memory_field") or {},
                 "body_v2": state.get("body_v2") or {},
+                "nervous_system": {
+                    key: (state.get("nervous_system") or {}).get(key)
+                    for key in ("line", "loop_ok", "loop_total", "edges_active", "traces")
+                },
                 "continuity": continuity,
                 "turns": state.get("turns"),
             },
@@ -1928,6 +1962,12 @@ class LaapLifeform:
                     )
             except Exception as exc:  # noqa: BLE001
                 log("body v2 feedback failed:", repr(exc))
+        self._ns_chain("action_feedback",
+                       detail=f"{tool or 'tool'}:{'ok' if success else 'fail'}",
+                       payload={"success": bool(success), "independent": bool(outcome.get("independent"))})
+        if not success:
+            self._ns_reflex("nociception_inhibit", detail=f"tool {tool or 'tool'} failed",
+                            payload={"basis": outcome.get("basis")})
         if outcome.get("independent") and success and tool:
             # 只有独立核验通过的成功才沉淀为程序性技能，避免把工具自报当经验。
             try:
@@ -2120,6 +2160,8 @@ class LaapLifeform:
             self.drive.tick()
         except Exception as exc:  # noqa: BLE001
             log("drive tick failed:", repr(exc))
+        self._ns_chain("perceive_user" if role == "user" else "perceive_tool",
+                       detail=text[:80], payload={"role": role})
         self._emit(
             "perception.user" if role == "user" else "perception.tool",
             {"chars": len(text), "role": role, "intensity": round(float(intensity), 2)},
@@ -2270,6 +2312,7 @@ class LaapLifeform:
             if field_items:
                 groups.insert(0, ("field", field_items))
         results = merge_recall(groups, query=query, limit=limit + 3)
+        self._ns_chain("recall", detail=query[:80])
         return {
             "query": query, "results": results[: limit + 3],
             "memory_confidence": field_confidence,
@@ -2359,6 +2402,7 @@ class LaapLifeform:
             growth_gain = self._satisfy("growth", 0.05, quality=0.85)
         self._record_provenance(text or f"{subject} {predicate} {obj}", source,
                                 ref=f"remember:{kind}")
+        self._ns_chain("remember", detail=(text or subject)[:80])
         self._save()
         return {
             "ok": True,
@@ -2477,6 +2521,8 @@ class LaapLifeform:
         self._frame("reflection", output or ("这一轮顺利" if success else "这一轮不顺利"),
                     source="self", salience=0.55 if success else 0.65,
                     meta={"success": bool(success), "connection": bool(connection)})
+        self._ns_chain("reflect", detail=(output or "")[:80],
+                       payload={"success": bool(success)})
         return {
             "ok": True,
             "reflection": reflection,
@@ -2633,6 +2679,7 @@ class LaapLifeform:
         self._frame("intention.commit", f"接下意图：{summary or intention.get('action') or drive}",
                     source="self", salience=0.6,
                     meta={"drive": intention.get("drive"), "due": float(due or 0.0)})
+        self._ns_chain("commit", detail=(summary or drive or "intention")[:80])
         self._save(force=True)
         commitment = result.get("commitment") or {}
         if getattr(self, "kernel_shadow", None) is not None and commitment.get("id"):
@@ -2849,6 +2896,8 @@ class LaapLifeform:
             "body": self.body.summary() if getattr(self, "body", None) is not None else {},
             "body_v2": (self.body_v2.summary()
                         if getattr(self, "body_v2", None) is not None else {}),
+            "nervous_system": (self.nervous_system.summary()
+                               if getattr(self, "nervous_system", None) is not None else {}),
             "kernel": self._kernel_view(),
             "kernels": self.kernels.snapshot() if getattr(self, "kernels", None) is not None else {},
             "bus": self.bus.summary() if getattr(self, "bus", None) is not None else {},
@@ -2922,6 +2971,7 @@ def dispatch(life: LaapLifeform, op: str, params: Dict[str, Any]) -> Any:
         if action == "update_voice" and kernel is not None:
             patch = params.get("voice") if isinstance(params.get("voice"), dict) else {}
             kernel.update_voice(patch)
+            life._ns_chain("self_modify", detail="update_voice")  # noqa: SLF001
         elif action == "voice_exemplar" and voice is not None:
             voice.add(str(params.get("text") or ""), context=str(params.get("context") or ""))
         elif action == "check_style":
@@ -2939,6 +2989,26 @@ def dispatch(life: LaapLifeform, op: str, params: Dict[str, Any]) -> Any:
             "relationship_kernel": relation.summary() if relation is not None else {},
             "boot": dict(getattr(life, "boot_packet", {}) or {}),
         }
+    if op == "nervous_system":
+        ns = getattr(life, "nervous_system", None)
+        if ns is None:
+            return {"ok": False, "error": "nervous system unavailable"}
+        action = str(params.get("action") or "summary")
+        extra: Dict[str, Any] = {}
+        if action == "chain":
+            extra["result"] = ns.chain(str(params.get("name") or ""),
+                                       detail=str(params.get("detail") or ""))
+        elif action == "reflex":
+            extra["result"] = ns.reflex(str(params.get("name") or ""),
+                                        detail=str(params.get("detail") or ""))
+        elif action == "trace":
+            extra["events"] = ns.trace(str(params.get("trace_id") or ""))
+        elif action == "dead_letter":
+            extra["dead_letter"] = ns.dead_letter(
+                str(params.get("topic") or "manual"),
+                str(params.get("detail") or ""), str(params.get("error") or ""))
+        return {"ok": True, **extra, "nervous_system": ns.summary(),
+                "state": life.state()}
     if op == "self_packet":
         return life.self_packet()
     if op == "body_v2":

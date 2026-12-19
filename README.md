@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="license">
   <img src="https://img.shields.io/badge/python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="python">
   <img src="https://img.shields.io/badge/node-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="node">
-  <img src="https://img.shields.io/badge/version-0.13.0-brightgreen?style=flat-square" alt="version">
+  <img src="https://img.shields.io/badge/version-0.14.0-brightgreen?style=flat-square" alt="version">
 </p>
 
 **DSH-LAAP 是一个 DeepSeek Harness（DSH）的 Cordis Host 插件**：它把 LAAP（Living Agent Application Protocol，活体智能体协议）的认知内核接进 DSH 的 agent 循环，让模型在会话之间拥有**连续的内在状态**——会饿、会在意、会承诺、会记得自己做过什么、也会承认自己不确定。
@@ -195,6 +195,29 @@ v0.7 把「我会不会、我准不准」变成行动门槛：
 
 
 
+
+
+## 认知神经系统 v2（v0.14.0）
+
+- `sidecar/laap_nervous_system.py`（`laap.ns.v1`）：8 内核 + 器官节点的有向信号图，
+  边带类型（afferent/appraisal/salience/broadcast/retrieval/predictive/planning/
+  efferent/reafference/feedback/learning/integration/reflex）、权重、活动计数、
+  trace；未知通路进 dead-letter，不再静默丢失。
+- **活性驱动的 10 段回路**：感知/世界·自我建模/需求·目标/工作空间/推理/规划/
+  行动/反馈/记忆·学习/自我修改；只有真实信号经过才标 active（声明不算）。
+- **链条与反射弧**：perceive/recall/infer/commit/action_feedback/reflect/
+  remember/wake 等真实操作触发对应通路；失败触发 nociception_inhibit 反射记录。
+- 理论依据与边界见 [`docs/NERVOUS-SYSTEM.md`](docs/NERVOUS-SYSTEM.md)：全局工作空间、
+  预测加工、核心情绪/评估、神经动力学（吸引子/竞争/再巩固/神经调质增益思路）、
+  身体图式与能动感；是工程类比，不是生物真实或意识声明。
+- 集成：`state.nervous_system`、`self_packet.state.nervous_system`、prompt 注入
+  「我的神经系统」；`nervous_system` op（summary/chain/reflex/trace/dead_letter）。
+- 当前阶段是**活动图与反射记录**，还不是主动控制注意/行动的选择器——Phase 3 做
+  注意竞争、增益/调质、扩散与全局广播控制，并以行为指标验收。
+
+```bash
+python sidecar/test_nervous_system.py
+```
 
 ## 身体图式 v2（v0.13.0）
 
