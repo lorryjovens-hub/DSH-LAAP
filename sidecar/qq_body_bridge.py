@@ -152,6 +152,36 @@ class QQBodyBridge:
             self._record_body("qq.send", "fail")
             return {"ok": False, "error": str(exc)}
 
+    def send_rich(self, peer: str, segments: Any, kind: str = "private") -> Dict[str, Any]:
+        """发富媒体：segments 可以是一段文本，也可以是 OneBot 消息段列表。"""
+        if isinstance(segments, str):
+            segments = [{"type": "text", "data": {"text": segments}}]
+        if not isinstance(segments, list) or not segments:
+            return {"ok": False, "error": "empty segments"}
+        clean = []
+        for seg in segments:
+            if not isinstance(seg, dict):
+                continue
+            stype = str(seg.get("type") or "")
+            data = seg.get("data") or {}
+            if stype in ("text", "face", "image", "record", "video", "music", "at", "reply", "mface", "file"):
+                clean.append({"type": stype, "data": data})
+        if not clean:
+            return {"ok": False, "error": "no valid segments"}
+        if kind == "group":
+            url = f"{self.onebot_url}/send_group_msg"
+            payload = {"group_id": int(peer), "message": clean}
+        else:
+            url = f"{self.onebot_url}/send_private_msg"
+            payload = {"user_id": int(peer), "message": clean}
+        try:
+            reply = self._post(url, payload)
+            self._record_body("qq.send", "ok")
+            return {"ok": True, "reply": reply}
+        except Exception as exc:  # noqa: BLE001
+            self._record_body("qq.send", "fail")
+            return {"ok": False, "error": str(exc)}
+
     def _record_body(self, action: str, result: str) -> None:
         """把发送结果记进 LAAP 身体图式；LAAP 不在也不影响发消息。"""
         try:
@@ -193,6 +223,14 @@ class QQBodyBridge:
                             self._send(400, {"ok": False, "error": "reply 需要 peer 和 text"})
                             return
                         self._send(200, owner.send(peer, text, kind=kind))
+                        return
+                    if path == "/send_rich":
+                        peer = str(body.get("peer") or "")
+                        if not peer:
+                            self._send(400, {"ok": False, "error": "send_rich 需要 peer"})
+                            return
+                        kind = str(body.get("kind") or "private")
+                        self._send(200, owner.send_rich(peer, body.get("segments") or [], kind=kind))
                         return
                     self._send(200, owner.handle_event(body))
                 except Exception as exc:  # noqa: BLE001
